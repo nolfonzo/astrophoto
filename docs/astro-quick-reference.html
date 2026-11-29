@@ -32,7 +32,7 @@
 
 <header>
   <h1>Astro &mdash; Telegram Quick Reference</h1>
-  <div class="sub">Sony a6400 &middot; pi4-astro-oz &middot; send <code>/astro</code> to your bot for this list</div>
+  <div class="sub">Sony a6400 &middot; send <code>/astro</code> to your bot for this list</div>
 </header>
 
 <div class="cols">
@@ -107,17 +107,19 @@ duration. Partial timing is rejected, not guessed.</div>
 <h2>From capture to video</h2>
 <div class="note">
 <span class="flow">capture &rarr; archive session &rarr; render</span><br><br>
-Frames land on the Pi. <b>Archiving is manual</b> &mdash; and the Pi keeps only
-the newest 200 frames, so archive a long run before it prunes itself.
+Frames land on the Pi. <b>Archiving is manual</b>, and it moves the frames off
+the Pi. Past 200 frames the Pi deletes older nights (never the latest).<br>
+<b>Run id</b> = <code>YYYYMMDD_HHMMSS</code>, sent when a timelapse starts.
+<b>Night</b> = <code>YYYYMMDD</code> of the morning it ends (noon to noon).
 </div>
 <table>
-<tr><td class="c">/astro sessions</td><td class="d">Runs on the Pi, by id</td></tr>
-<tr><td class="c">/astro shots &lt;id&gt;</td><td class="d">Frames + thumbnails</td></tr>
-<tr><td class="c">/astro archive session &lt;id&gt;</td><td class="d">Copy a run to the LXD</td></tr>
-<tr><td class="c">/astro archive last | &lt;frame&gt;</td><td class="d">Copy one frame</td></tr>
-<tr><td class="c">/astro archived <span class="opt">[id]</span></td><td class="d">Browse the archive</td></tr>
-<tr><td class="c">/astro render &lt;id&gt;</td><td class="d">Stitch a run into MP4</td></tr>
-<tr><td class="c">/astro delete session &lt;id&gt; <span class="opt">confirm</span></td><td class="d">Delete from the Pi</td></tr>
+<tr><td class="c">/astro sessions</td><td class="d">Runs on the Pi, by run id</td></tr>
+<tr><td class="c">/astro shots &lt;night&gt;</td><td class="d">Frames + thumbnails</td></tr>
+<tr><td class="c">/astro archive session &lt;night&gt;</td><td class="d">Move a night to the server</td></tr>
+<tr><td class="c">/astro archive last | &lt;frame&gt;</td><td class="d">Archive one frame</td></tr>
+<tr><td class="c">/astro archived <span class="opt">[night]</span></td><td class="d">Browse the archive</td></tr>
+<tr><td class="c">/astro render &lt;run id&gt;</td><td class="d">Stitch a run into MP4</td></tr>
+<tr><td class="c">/astro delete session &lt;night&gt; <span class="opt">confirm</span></td><td class="d">Delete from the Pi</td></tr>
 <tr><td class="c">/astro delete all <span class="opt">confirm</span></td><td class="d">Delete everything</td></tr>
 </table>
 </section>
@@ -139,10 +141,10 @@ the newest 200 frames, so archive a long run before it prunes itself.
 <section>
 <h2>Before a session</h2>
 <div class="note">
-<b>1.</b> Camera on, dial to <b>M</b>.<br>
-<b>2.</b> Menu &rarr; Setup &rarr; USB Connection &rarr; <b>PC Remote</b>.
-If it enumerates as &ldquo;charging mode&rdquo;, gphoto2 cannot see it.<br>
-<b>3.</b> <code>/astro battery</code> to confirm the link.
+<b>1.</b> Camera <b>on</b>, dial to <b>M</b>. Switched off it only charges
+(&ldquo;charging mode&rdquo;) and cannot be controlled.<br>
+<b>2.</b> Menu &rarr; Setup &rarr; USB Connection &rarr; <b>PC Remote</b>.<br>
+<b>3.</b> <code>/astro preview</code> to confirm the link.
 </div>
 </section>
 
@@ -155,13 +157,17 @@ on this APS-C body &mdash; the crop factor is easy to forget. 20&thinsp;mm
 <b>NPF is stricter.</b> For pin-point stars at 100%, 20&thinsp;mm f/2.8
 &rarr; ~11&thinsp;s. The 500 rule was written for film.<br>
 <b>Bulb is automatic</b> above 30&thinsp;s.<br>
-<b>Mount control is not implemented</b> &mdash; <code>/astro track</code> says so.
+<b>Day to night</b> is exposure ramping, not bracketing:
+<code>profile=timelapse-sunset</code>.<br>
+<b>Mount control is not implemented</b> &mdash; <code>/astro track</code> says so.<br>
+<b>Not working yet:</b> <code>battery</code>, <code>render</code>, and the reply to
+<code>profiles</code>. See the guide.
 </div>
 </section>
 
 </div>
 
 <footer>
-  <span>Each frame: ARW + JPEG preview + JSON sidecar &rarr; /shots on pi4-astro-oz &middot; browse at :8080</span>
-  <span>20 Aug 2026</span>
+  <span>Each frame: ARW + JPEG preview + JSON sidecar &rarr; shots/ on the Pi &middot; browse at :8080 &middot; console at :8080/console/</span>
+  <span>29 Nov 2026</span>
 </footer>

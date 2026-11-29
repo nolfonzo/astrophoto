@@ -1,8 +1,20 @@
 # Astrophotography System Guide
 
-Control your Sony camera remotely via Telegram bot (`@dangarisland_bot`).
+Control a Sony camera from Telegram. Every command starts with `/astro`, sent
+to the site's bot (`@dangarisland_bot` at Dangar). Sending `/astro` on its own
+replies with the command list.
 
-All commands start with `/astro`. The camera lives on the Pi 4 at Dangar Island; commands flow through Node-RED on the LXD server.
+The camera is cabled to a Raspberry Pi 4. Commands travel Telegram → Node-RED
+on the site's server → MQTT → the Pi. There are two rigs running this same
+repo: `pi4-astro-oz` (Dangar, Node-RED on the LXD) and `pi4-chile` (the cabin,
+Node-RED on the n150).
+
+The one-page version of this guide is `docs/astro-quick-reference.pdf`.
+
+Replies go to the first admin's chat, whoever sent the command.
+
+Checked against the code on 2026-11-29. Some commands do not work; they are
+listed under [Known problems](#known-problems).
 
 ---
 
@@ -11,19 +23,21 @@ All commands start with `/astro`. The camera lives on the Pi 4 at Dangar Island;
 - [User Manual](#user-manual)
   - [Camera setup](#1-camera-setup)
   - [Taking a test shot](#2-taking-a-test-shot)
-  - [Capture sessions](#3-capture-sessions)
-  - [Timelapse — basic](#4-timelapse--basic)
-  - [Timelapse — profiles](#5-timelapse--profiles)
-  - [Timelapse — exposure ramping](#6-timelapse--exposure-ramping)
-  - [Managing custom profiles](#7-managing-custom-profiles)
+  - [Capturing](#3-capturing)
+  - [Timelapse](#4-timelapse)
+  - [Profiles](#5-profiles)
+  - [Exposure ramping (day to night)](#6-exposure-ramping-day-to-night)
+  - [Your own profiles](#7-your-own-profiles)
   - [Reviewing and archiving shots](#8-reviewing-and-archiving-shots)
   - [Rendering a timelapse video](#9-rendering-a-timelapse-video)
-  - [Tips and best practices](#10-tips-and-best-practices)
-- [Reference Guide](#reference-guide)
+  - [Tips](#10-tips)
+  - [The web console](#11-the-web-console)
+- [Reference](#reference)
   - [All commands](#all-commands)
-  - [Built-in timelapse profiles](#built-in-timelapse-profiles)
-  - [Parameter reference](#parameter-reference)
+  - [Built-in profiles](#built-in-profiles)
+  - [Parameters](#parameters)
   - [Common workflows](#common-workflows)
+- [Known problems](#known-problems)
 
 ---
 
@@ -31,458 +45,517 @@ All commands start with `/astro`. The camera lives on the Pi 4 at Dangar Island;
 
 ## 1. Camera setup
 
-Before capturing, check the camera is connected and set to the right model:
+On the camera, before anything else:
+
+1. Switch it **on**. Switched off, it only charges from the Pi and shows up
+   on USB as "charging mode", which cannot be controlled.
+2. Menu → Setup → USB Connection → **PC Remote**.
+3. Mode dial to **M**. The Pi always sends both exposure and ISO and does not
+   check the dial; in any other mode the camera overrides them.
+
+Then check the rig:
 
 ```
-/astro status          — check current state
-/astro camera          — show active camera, limits, defaults
-/astro camera a6400    — switch to a6400 (or a6700)
+/astro status          — state, camera, active settings
+/astro camera          — active camera, its limits and defaults
+/astro camera a6400    — switch body (a6400 or a6700)
 ```
 
-The camera must be in **Manual** mode for full control of exposure and ISO. In Aperture or Shutter Priority modes, the camera ignores exposure commands (but still obeys ISO).
-
-**Battery check:**
-```
-/astro battery
-```
+`/astro limits`, `/astro exposures` and `/astro isos` list what the camera
+accepts. A value outside the limits is refused with an error; it is never
+quietly changed to the nearest allowed value.
 
 ---
 
 ## 2. Taking a test shot
 
-Before committing to a long session, take a quick preview to check framing and focus:
-
 ```
-/astro preview                         — 1/1000s at ISO 1600 (daylight check)
-/astro preview exposure=2 iso=3200     — 2s at ISO 3200 (night check)
+/astro preview                         — one ordinary daylight frame
+/astro preview exposure=2 iso=3200     — a night check
 ```
 
-The preview is sent directly to Telegram as a JPEG. If it looks good, you're ready to shoot.
+A preview is always a single frame, sent to Telegram as a JPEG. Without
+settings it uses the `daylight` profile (1/500 s, ISO 100).
+
+`/astro last` resends the most recent frame.
 
 ---
 
-## 3. Capture sessions
-
-A single capture takes one or more frames with fixed settings:
+## 3. Capturing
 
 ```
-/astro capture                                    — 1 frame at current profile settings
-/astro capture frames=10                          — 10 frames
-/astro capture frames=20 exposure=90 iso=3200     — deep sky: 20 × 90s at ISO 3200
+/astro capture                                    — the active settings
+/astro capture frames=10                          — a burst of 10
+/astro capture frames=20 exposure=90 iso=3200     — 20 × 90 s for stacking
+/astro capture profile=milky-way                  — a named profile
 ```
 
-Each frame is saved as an ARW (Sony RAW) on the Pi. A JPEG preview is sent to Telegram after each frame.
+Each frame is saved on the Pi as a Sony raw file (ARW) with a JPEG preview
+and a small JSON file recording the ISO and exposure actually used.
 
-**Checking on a running capture:**
-```
-/astro status     — shows current frame count
-```
+When the run finishes, the bot sends the last frame with a one-line summary.
+Frames are not sent one by one; ask for the latest with `/astro last`.
 
-**Stopping early:**
-```
-/astro abort
-```
+- Up to 30 s, the exposure is set to the nearest shutter speed the camera
+  has (`/astro exposures` lists them). Over 30 s it uses bulb automatically.
+- A frame that fails is tried once more after 3 seconds before the run stops
+  with an error.
+- `delay=S` adds a pause between the frames of a burst.
 
-**Profile** stores your default settings (frames, exposure, ISO) so you don't have to type them every time:
-```
-/astro profile                                — show current profile
-/astro profile frames=20 exposure=90 iso=3200 — update profile
-/astro defaults load                          — reset profile to camera defaults
-```
+**Stopping:** `/astro abort`. It stops between frames; an exposure already
+running finishes first.
 
----
-
-## 4. Timelapse — basic
-
-A timelapse takes frames at a regular interval. The key parameter is `interval` — the time **from the start of one frame to the start of the next** (not the gap between frames).
+**The active settings** are what a bare `/astro capture` uses:
 
 ```
-/astro timelapse interval=10 frames=120 exposure=1 iso=400
+/astro profile                                — show them
+/astro profile frames=20 exposure=90 iso=3200 — change them
+/astro defaults load                          — back to the camera's baseline
 ```
 
-This takes 120 frames, one every 10 seconds (20 minutes total).
-
-**Using duration instead of frames:**
-```
-/astro timelapse interval=6 duration=5400 exposure=0.5 iso=100
-```
-`duration=5400` = 90 minutes. Frame count is calculated automatically (900 frames).
-
-**Interval tips:**
-- 5–6s for fast-moving clouds or golden hour
-- 10–15s for general day/night transitions
-- 25–30s for star trails and long night shoots
-- Keep `interval > exposure + ~2s` for camera processing time
-
-When a timelapse starts, the bot sends a **run ID** (`YYYYMMDD_HHMMSS`) — save this, you'll need it to render the video later.
-
----
-
-## 5. Timelapse — profiles
-
-Instead of specifying all parameters manually, use a named profile:
+Only `frames`, `exposure` and `iso` can be set this way. They are held in
+memory and return to the baseline when the Pi's bridge restarts. The baseline
+itself is kept per camera and survives restarts:
 
 ```
-/astro timelapse profile=timelapse-sunset
-```
-
-**Listing available profiles:**
-```
-/astro profiles
-```
-
-### Naming convention
-
-A profile whose name starts with `timelapse-` runs a **sequence** — it carries
-an interval and a duration. Any other name is a **single shot**. The name tells
-you which you are getting, so `/astro capture profile=deep-sky` cannot
-accidentally start a three-hour run.
-
-Profiles work with both `/astro capture` and `/astro timelapse`.
-
-**Presets** are a different thing: they snapshot the active camera settings
-(frames, exposure, ISO) with no timing at all.
-
-### Built-in profiles
-
-| Profile | Duration | Interval | ISO | Exposure | Notes |
-|---|---|---|---|---|---|
-| `timelapse-sunset` | 90 min | 6s | 100→3200 | 0.5s→4s | Ramps 50 min, holds 40 min |
-| `timelapse-sunrise` | 90 min | 6s | 3200→100 | 4s→0.5s | Ramps 50 min, holds 40 min |
-| `timelapse-blue-hour` | 40 min | 6s | 400→1600 | 1s→3s | Ramps 20 min, holds 20 min |
-| `timelapse-night-sky` | 2 hrs | 30s | 3200 fixed | 15s | Fixed, no ramp |
-| `timelapse-stars` | 3 hrs | 30s | 6400 fixed | 20s | Fixed, no ramp |
-| `timelapse-golden-hour` | 1 hr | 5s | 100 fixed | 0.01s | Short, auto-ish |
-
-You can override any profile parameter on the command line:
-```
-/astro timelapse profile=timelapse-night-sky duration=10800    — extend to 3 hours
-/astro timelapse profile=timelapse-sunset ramp_duration=2400   — ramp over 40 min instead of 50
+/astro defaults frames=1 exposure=0.01 iso=400 — change the baseline
+/astro camera                                  — shows it, as "Defaults"
 ```
 
 ---
 
-## 6. Timelapse — exposure ramping
+## 4. Timelapse
 
-For twilight transitions, the system ramps **ISO and exposure logarithmically** across the timelapse — matching how light actually changes (exponentially, not linearly).
+There is no separate timelapse command. A capture becomes a timelapse when it
+has an `interval` **and** an end, either `frames` or `duration`:
+
+```
+/astro capture interval=10 frames=120 exposure=1 iso=400
+```
+
+120 frames, one every 10 seconds, 20 minutes in all.
+
+```
+/astro capture interval=6 duration=5400 exposure=0.5 iso=100
+```
+
+`duration=5400` is 90 minutes; the frame count is worked out for you (900).
+
+`interval` is the time from the start of one frame to the start of the next,
+not the gap between them. Keep it longer than the exposure plus a couple of
+seconds for the camera to save the frame.
+
+Half a timelapse is refused, not guessed at: `duration` without `interval`, or
+`interval` without `frames` or `duration`, replies with an error. `frames` on
+its own is a burst (section 3), not a timelapse.
+
+`delay_start=300` waits five minutes before the first frame.
+
+When a timelapse starts, the bot sends its **run ID** (`YYYYMMDD_HHMMSS`).
+Keep it: the render command needs it.
+
+While it runs the bot sends one line per frame ("Frame 3/900 done · next in
+5s"), so a long run is a long thread. Mute the chat if that is too much.
+
+**Interval guide**
+
+- 5–6 s: fast clouds, golden hour
+- 10–15 s: ordinary day-to-night changes
+- 25–30 s: stars and long night runs
+
+---
+
+## 5. Profiles
+
+A profile is a named set of parameters. Use one with `profile=`:
+
+```
+/astro profiles                              — list them all (see Known problems)
+/astro capture profile=timelapse-night-sky
+/astro capture profile=timelapse-night-sky duration=10800   — same, but 3 hours
+```
+
+Anything typed on the command wins over the profile.
+
+What a profile does depends on what is in it, not on its name. One that
+carries an interval and a duration runs a timelapse; one without takes single
+frames. The built-in timelapse profiles are named `timelapse-…` only so the
+list reads clearly.
+
+The built-in profiles are listed in the [Reference](#built-in-profiles).
+
+Profile names are lower case: the bot lower-cases the whole message before
+reading it.
+
+---
+
+## 6. Exposure ramping (day to night)
+
+This is what carries a timelapse from evening light into full night: the ISO
+and the shutter time change a little with every frame. Photographers call it
+exposure ramping, or a "holy grail" timelapse. (Bracketing is something else:
+several different exposures of the same moment.)
+
+The ready-made ones are profiles:
+
+```
+/astro capture profile=timelapse-sunset      — 90 min, day into night
+/astro capture profile=timelapse-sunrise     — 90 min, night into day
+/astro capture profile=timelapse-blue-hour   — 40 min of twilight
+```
 
 ### How it works
 
-- `iso_start` / `iso_end` — ISO at frame 1 and last ramp frame
-- `exposure_start` / `exposure_end` — exposure time at frame 1 and last ramp frame
-- `ramp_duration` — how many seconds the ramp runs before holding at the end values
+- `iso_start` / `iso_end`: ISO at the first frame and at the end of the ramp
+- `exposure_start` / `exposure_end`: shutter time at the first frame and at
+  the end of the ramp
+- `ramp_duration`: how many seconds the ramp takes. After that the camera
+  holds the end values for the rest of the run. Leave it out and the ramp
+  takes the whole run.
 
-The ramp follows a log curve: doubling ISO takes the same number of frames whether you're going from 100→200 or 1600→3200. This matches real-world light behaviour and produces smooth transitions.
+Both ramps follow a log curve, the way light itself changes: going from ISO
+100 to 200 takes as many frames as going from 1600 to 3200. Each frame's ISO
+is rounded to the nearest value the camera really has (100, 125, 160, 200 …
+32000), and the shutter time is kept inside the camera's limits.
 
-**After `ramp_duration` elapses**, ISO and exposure are clamped at their end values for the rest of the timelapse. So for `timelapse-sunset`, the first 50 minutes ramp from daylight to dark settings, then the camera holds at ISO 3200 / 4s for the final 40 minutes of full darkness.
+So `timelapse-sunset` spends 50 minutes going from ISO 100 at 0.5 s to ISO
+3200 at 4 s, then holds there for the last 40 minutes of darkness.
 
-### Ramping manually (without a profile)
+A ramp only applies to a timelapse (a capture with an interval).
+
+### By hand
 
 ```
-/astro timelapse interval=6 duration=5400 iso_start=100 iso_end=3200 exposure_start=0.5 exposure_end=4 ramp_duration=3000
+/astro capture interval=6 duration=5400 iso_start=100 iso_end=3200 exposure_start=0.5 exposure_end=4 ramp_duration=3000
 ```
 
-### ISO-only ramp (fixed exposure)
+ISO only, fixed shutter:
 
 ```
-/astro timelapse interval=10 duration=3600 exposure=2 iso_start=200 iso_end=3200
+/astro capture interval=10 duration=3600 exposure=2 iso_start=200 iso_end=3200
 ```
-
-### The 500 rule reminder
-
-For night sections with stars, keep exposure ≤ `500 ÷ focal_length_mm` to avoid star trails in individual frames. For a 20mm lens: max ~25s.
 
 ---
 
-## 7. Managing custom profiles
+## 7. Your own profiles
 
-Save your own profiles to avoid retyping parameters:
+Define one with whatever parameters you like:
 
-```
-/astro profile add <name> key=val key=val ...
-```
-
-**Examples:**
 ```
 /astro profile add my-sunset interval=8 duration=7200 iso_start=200 iso_end=1600 exposure_start=1 exposure_end=6 ramp_duration=3600
-
 /astro profile add storm-clouds interval=4 duration=3600 iso=400 exposure=0.01
-
-/astro profile add deepsky-session interval=30 duration=14400 iso=6400 exposure=25
 ```
 
-**Deleting a custom profile:**
+Or name the active settings as they stand:
+
 ```
-/astro profile rm my-sunset
+/astro profile save m42          — save the active frames / exposure / ISO
+/astro profile load m42          — make a profile the active settings
 ```
 
-Built-in profiles (sunset, sunrise, etc.) cannot be deleted — only custom ones.
+`load` is for single-shot profiles. To run a timelapse profile, use
+`/astro capture profile=<name>` (see [Known problems](#known-problems)).
+
+Remove one with `/astro profile rm <name>`. Built-in profiles cannot be
+removed.
+
+**Where they live.** Profiles come from three places, later ones winning:
+
+1. built into the code
+2. `config/shared-profiles.json`, in the repo, so the same on both rigs
+3. `config/profiles.json`, this rig only, not in git
+
+Everything `/astro profile add` and `save` do goes into the third. To send a
+good one to the other rig, move its entry into `shared-profiles.json`, commit
+and push; the other Pi picks it up on `git pull` with no restart.
 
 ---
 
 ## 8. Reviewing and archiving shots
 
-Shots live on the Pi until you archive them to the LXD server (`/media/astrophoto`).
+Frames stay on the Pi until you archive them to the site's server (the LXD's
+`/media/astrophoto` at Dangar, the n150's HDD at the cabin).
 
-**See what's on the Pi:**
+### Two kinds of ID
+
+- A **run** is one capture command. Its ID is `YYYYMMDD_HHMMSS`, the moment it
+  started. `render` takes a run ID.
+- A **night** is everything shot from noon to noon. Its ID is the `YYYYMMDD`
+  of the day it ends, so an evening run on the 29th and a 2 am run on the 30th
+  are both night `20261130`. `shots`, `archive session`, `archived` and
+  `delete session` take a night.
+
+### On the Pi
+
 ```
-/astro sessions                     — list sessions (grouped by date)
-/astro shots 20260401               — thumbnails + frame IDs for a session
+/astro sessions                     — runs on the Pi, newest first, with what is archived
+/astro shots 20261130               — frame IDs and the first five thumbnails for a night
 ```
 
-**Archive to LXD:**
+### Archive
+
 ```
-/astro archive session 20260401     — copy entire session to LXD archive
+/astro archive session 20261130     — move a whole night to the server
 /astro archive last                 — archive the most recent frame
-/astro archive <id>                 — archive a specific frame by ID
+/astro archive 213000_4             — archive one frame by its ID
 ```
 
-**Browse the LXD archive:**
+Archiving a night **moves** it: each frame is copied to the server, checked,
+and then deleted from the Pi. Frames already on the server are skipped.
+
 ```
-/astro archived                     — list all archived sessions
-/astro archived 20260401            — list frames for a specific session
+/astro archived                     — nights in the archive, with sizes
+/astro archived 20261130            — the frames of one night
 ```
 
-The archive URL is also shown as a clickable link in the response.
+### Clearing the Pi
 
-**Get the last frame:**
 ```
-/astro last     — resend the most recent frame preview to Telegram
+/astro delete session 20261130           — asks you to confirm
+/astro delete session 20261130 confirm   — deletes that night from the Pi
+/astro delete all confirm                — deletes everything on the Pi
 ```
 
-**Clean up the Pi:**
-```
-/astro delete session 20260401           — delete a session (asks for confirm)
-/astro delete session 20260401 confirm   — actually delete
-/astro delete all confirm                — wipe everything from Pi
-```
+The Pi also tidies itself. After a run finishes, if it holds more than 200
+raw frames (`SHOTS_KEEP`), it deletes whole older nights, oldest first, until
+it is back under. The most recent night is never touched. Archive what you
+want to keep.
 
 ---
 
 ## 9. Rendering a timelapse video
 
-Once frames are archived to LXD, render them into an MP4:
+Once a run's frames are in the archive:
 
 ```
-/astro render 20260401_213000
+/astro render 20261129_213000
 ```
 
-The run ID (`YYYYMMDD_HHMMSS`) is shown when the timelapse starts. If you missed it, `/astro archived <session>` lists all run IDs in an archived session.
+The render stitches the run's JPEG previews, in order, into a 24 fps H.264
+MP4 named `timelapse_<run id>.mp4` in the archive, and replies with a
+download link. 900 frames take a few minutes.
 
-The render:
-- Uses the `_preview.jpg` version of each frame (already JPEG-converted)
-- Sorts frames by filename (chronological)
-- Outputs 24fps H.264 MP4 via ffmpeg
-- Returns a download link when done
-
-Rendering 900 frames takes a few minutes. The output file is named `timelapse_YYYYMMDD_HHMMSS.mp4` in the archive.
+The run ID is in the bot's reply when the timelapse starts, and in
+`/astro sessions` for as long as the frames are still on the Pi.
 
 ---
 
-## 10. Tips and best practices
+## 10. Tips
 
-**For twilight (holy grail) timelapses:**
-- Start the timelapse ~5–10 min before you want ramping to begin (the `timelapse-sunset` profile runs for 90 min — start it at golden hour)
-- `timelapse-blue-hour` is better if you only want the 40-minute twilight window without the full golden hour buildup
-- Cloudy nights will have the ramp complete faster — you can always shorten `ramp_duration`
+**Star trails and the 500 rule.** On this APS-C body, stars start to trail at
+about `500 ÷ (focal length × 1.5)` seconds: 16 mm → ~21 s, 20 mm → ~17 s. The
+crop factor is easy to forget. For pin-sharp stars at full size the limit is
+roughly half that again.
 
-**For night sky:**
-- Camera in Manual mode is essential — Auto ISO or Auto shutter will fight the ramp
-- Check battery with `/astro battery` before a long shoot
-- `timelapse-night-sky` (30s interval) gives you 240 frames/2 hrs — ~10 seconds of video at 24fps
-- `timelapse-stars` (30s interval, 3 hrs) gives ~360 frames — ~15 seconds of video
+**Twilight runs**
 
-**Post-processing:**
-- The rendered MP4 is a direct stitch of JPEGs at 24fps
-- For de-flickering, colour grading, or LUT work, import the individual ARW files from the archive into Lightroom or DaVinci Resolve
-- LRTimelapse is the gold standard for holy grail deflicker if you want silky-smooth transitions
+- Start `timelapse-sunset` at golden hour; it runs 90 minutes.
+- `timelapse-blue-hour` is the 40-minute twilight window on its own.
+- If the light goes faster than the ramp, shorten `ramp_duration`.
 
-**Checking mid-capture:**
-- `/astro status` shows current frame and total
-- Frame previews are sent to Telegram as they're captured
-- `/astro last` resends the most recent preview if you missed it
+**Night runs**
+
+- `timelapse-night-sky`: 240 frames in 2 hours, 10 seconds of video at 24 fps.
+- `timelapse-stars`: 360 frames in 3 hours, 15 seconds of video.
+- The camera battery is small. For anything over an hour or two, power the
+  camera externally.
+
+**While it runs**
+
+- The bot sends a line after every timelapse frame.
+- `/astro status` shows the current frame and the total.
+- `/astro last` sends the latest frame.
+
+**Afterwards.** The rendered MP4 is a straight stitch of the previews. For
+de-flickering or grading, work from the ARW files in the archive.
 
 ---
 
-# Reference Guide
+## 11. The web console
+
+The Pi serves its own control page: `http://<the Pi's address>:8080/console/`.
+It talks straight to the Pi, so capturing and profiles work from any device on
+the same network, including a phone hotspot with no internet. Archive and
+render still go through the site's server.
+
+`http://<the Pi's address>:8080/` lists the frames on the Pi.
+
+---
+
+# Reference
 
 ## All commands
 
-> `/astro track` exists but is a stub — it replies "Mount not connected yet".
-> Star Adventurer 2i integration is not implemented.
-
-
-### Camera & Profile
-
-| Command | Description |
-|---|---|
-| `/astro status` | Current state, camera, active profile |
-| `/astro camera` | Camera info, limits, defaults, active profile |
-| `/astro camera a6400\|a6700` | Switch active camera |
-| `/astro battery` | Battery level |
-| `/astro limits` | Camera exposure and ISO limits |
-| `/astro isos` | List valid ISO values |
-| `/astro exposures` | List valid shutter speeds |
-| `/astro profile` | Show active profile |
-| `/astro profile frames=N exposure=S iso=N` | Update active profile |
-| `/astro defaults` | Show camera defaults |
-| `/astro defaults frames=N exposure=S iso=N` | Save new camera defaults |
-| `/astro defaults load` | Reset active profile to camera defaults |
-
-### Presets (named profile snapshots)
-
-| Command | Description |
-|---|---|
-| `/astro preset list` | List saved presets |
-| `/astro preset save <name>` | Save current profile as preset |
-| `/astro preset load <name>` | Load preset into active profile |
-| `/astro preset show <name>` | Show preset settings |
-| `/astro preset delete <name>` | Delete a preset |
-
 ### Capture
 
-| Command | Description |
+| Command | What it does |
 |---|---|
-| `/astro capture` | One frame at profile settings |
-| `/astro capture [frames=N] [exposure=S] [iso=N]` | Capture with overrides |
-| `/astro preview [exposure=S] [iso=N]` | Quick single-frame preview |
-| `/astro last` | Resend last preview to Telegram |
-| `/astro abort` | Stop current capture |
+| `/astro status` | State, camera, active settings |
+| `/astro capture` | Run the active settings |
+| `/astro capture profile=<name>` | Run a named profile |
+| `/astro capture [frames=N] [exposure=S] [iso=N]` | Override anything |
+| `/astro capture interval=S (frames=N \| duration=S) …` | A timelapse |
+| `/astro preview [exposure=S] [iso=N]` | One quick frame |
+| `/astro last` | Resend the last frame |
+| `/astro abort` | Stop the run |
+
+### Profiles
+
+| Command | What it does |
+|---|---|
+| `/astro profiles` | List all profiles |
+| `/astro profile` | Show the active settings |
+| `/astro profile [frames=N] [exposure=S] [iso=N]` | Change the active settings |
+| `/astro profile load <name>` | Make a profile the active settings |
+| `/astro profile save <name>` | Save the active settings as a profile |
+| `/astro profile add <name> key=val …` | Define a profile |
+| `/astro profile rm <name>` | Delete a profile of your own |
+
+### Camera
+
+| Command | What it does |
+|---|---|
+| `/astro camera` | Camera, limits, defaults |
+| `/astro camera a6400\|a6700` | Switch body |
+| `/astro defaults frames=N exposure=S iso=N` | Change the camera's baseline settings |
+| `/astro defaults load` | Reset the active settings to the baseline |
+| `/astro battery` | Battery level (see Known problems) |
+| `/astro limits` | Exposure and ISO limits |
+| `/astro exposures` | Valid shutter speeds |
+| `/astro isos` | Valid ISO values |
+
+### Shots, archive, render
+
+| Command | What it does |
+|---|---|
+| `/astro sessions` | Runs on the Pi, by run ID |
+| `/astro shots <night>` | Frames and thumbnails for a night |
+| `/astro archive session <night>` | Move a night to the server |
+| `/astro archive last` | Archive the most recent frame |
+| `/astro archive <frame id>` | Archive one frame |
+| `/astro archived [night]` | Browse the archive |
+| `/astro render <run id>` | Stitch a run into an MP4 |
+| `/astro delete session <night> [confirm]` | Delete a night from the Pi |
+| `/astro delete all [confirm]` | Delete everything on the Pi |
+
+`<night>` is `YYYYMMDD`, `<run id>` is `YYYYMMDD_HHMMSS`, `<frame id>` is
+`HHMMSS_N`. See [Two kinds of ID](#two-kinds-of-id).
+
+### Mount
+
+`/astro track` replies "Mount not connected yet". Star Adventurer 2i control
+is not built.
+
+---
+
+## Built-in profiles
+
+### Single shot
+
+| Profile | Exposure | ISO | Frames |
+|---|---|---|---|
+| `daylight` | 1/500 | 100 | 1 |
+| `overcast` | 1/250 | 200 | 1 |
+| `indoor` | 1/60 | 1600 | 1 |
+| `focus-check` | 1/60 | 6400 | 1 |
+| `moon` | 1/125 | 100 | 1 |
+| `milky-way` | 20 s | 3200 | 1 |
+| `deep-sky` | 30 s | 1600 | 20 |
 
 ### Timelapse
 
-| Command | Description |
-|---|---|
-| `/astro timelapse profile=<name>` | Run a named timelapse profile |
-| `/astro timelapse profile=<name> duration=S` | Profile with any parameter overridden |
-| `/astro timelapse interval=S [frames=N\|duration=S] [exposure=S] [iso=N]` | Manual timelapse |
-| `/astro timelapse ... iso_start=N iso_end=N exposure_start=S exposure_end=S [ramp_duration=S]` | With exposure ramp |
-| `/astro profiles` | List all timelapse profiles (built-in + custom) |
-| `/astro profile add <name> key=val ...` | Save a custom timelapse profile |
-| `/astro profile rm <name>` | Delete a custom profile |
-
-### Sessions, Archive, Render
-
-| Command | Description |
-|---|---|
-| `/astro sessions` | List sessions on Pi |
-| `/astro shots <YYYYMMDD>` | Frame list + thumbnails for session |
-| `/astro archive session <YYYYMMDD>` | Archive session to LXD |
-| `/astro archive last` | Archive most recent frame |
-| `/astro archive <id>` | Archive frame by ID |
-| `/astro archived [session]` | Browse LXD archive |
-| `/astro render <YYYYMMDD_HHMMSS>` | Render timelapse run to MP4 |
-| `/astro delete session <YYYYMMDD> [confirm]` | Delete session from Pi |
-| `/astro delete all [confirm]` | Delete all shots from Pi |
-
----
-
-## Built-in timelapse profiles
-
-| Profile | Duration | Interval | ISO | Exposure | Ramp |
+| Profile | Runs | Every | ISO | Exposure | Ramp |
 |---|---|---|---|---|---|
-| `timelapse-sunset` | 90 min | 6s | 100 → 3200 | 0.5s → 4s | 50 min, then hold |
-| `timelapse-sunrise` | 90 min | 6s | 3200 → 100 | 4s → 0.5s | 50 min, then hold |
-| `timelapse-blue-hour` | 40 min | 6s | 400 → 1600 | 1s → 3s | 20 min, then hold |
-| `timelapse-night-sky` | 2 hrs | 30s | 3200 | 15s | Fixed |
-| `timelapse-stars` | 3 hrs | 30s | 6400 | 20s | Fixed |
-| `timelapse-golden-hour` | 1 hr | 5s | 100 | ~0.01s | Fixed |
-
-All durations and ramp windows can be overridden per-command.
+| `timelapse-sunset` | 90 min | 6 s | 100 → 3200 | 0.5 s → 4 s | 50 min, then hold |
+| `timelapse-sunrise` | 90 min | 6 s | 3200 → 100 | 4 s → 0.5 s | 50 min, then hold |
+| `timelapse-blue-hour` | 40 min | 6 s | 400 → 1600 | 1 s → 3 s | 20 min, then hold |
+| `timelapse-night-sky` | 2 hr | 30 s | 3200 | 15 s | none |
+| `timelapse-stars` | 3 hr | 30 s | 6400 | 20 s | none |
+| `timelapse-golden-hour` | 60 min | 5 s | 100 | 1/100 | none |
 
 ---
 
-## Parameter reference
+## Parameters
 
-### Timelapse parameters
+| Parameter | Meaning |
+|---|---|
+| `profile` | Named profile to start from; anything else on the command wins |
+| `frames` | Number of frames |
+| `exposure` | Shutter time in seconds; fractions work (`0.5`, `1/30`) |
+| `iso` | ISO for every frame |
+| `interval` | Seconds from the start of one frame to the start of the next |
+| `duration` | Total seconds; the frame count is worked out from the interval |
+| `delay_start` | Seconds to wait before the first frame |
+| `delay` | Seconds to pause between the frames of a burst (not a timelapse) |
+| `iso_start`, `iso_end` | ISO at the first frame and at the end of the ramp |
+| `exposure_start`, `exposure_end` | Shutter time at the first frame and at the end of the ramp |
+| `ramp_duration` | Seconds the ramp takes before holding; left out, the whole run |
 
-| Parameter | Type | Description |
-|---|---|---|
-| `profile` | string | Named profile to use (overridden by any explicit params) |
-| `frames` | integer | Number of frames to capture |
-| `duration` | seconds | Total duration — auto-calculates frames if frames not given |
-| `interval` | seconds | Frame-start to frame-start timing (must be > exposure + ~2s) |
-| `exposure` | seconds | Shutter speed per frame (use fractions: `0.5`, `1/30`) |
-| `iso` | integer | Fixed ISO for all frames |
-| `iso_start` | integer | ISO at frame 1 (ramp start) |
-| `iso_end` | integer | ISO at last ramp frame |
-| `exposure_start` | seconds | Exposure at frame 1 (ramp start) |
-| `exposure_end` | seconds | Exposure at last ramp frame |
-| `ramp_duration` | seconds | How long to ramp before holding at end values. `0` = ramp full duration |
-| `delay_start` | seconds | Wait before starting capture |
-
-### Ramp behaviour
-
-- ISO ramp is **logarithmic** — each stop takes the same number of frames regardless of absolute value
-- Exposure ramp is also logarithmic — halving from 4s→2s takes the same frames as 2s→1s
-- ISO values are snapped to the nearest standard stop: 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800, 25600
-- Once `ramp_duration` elapses, ISO and exposure hold at their end values
-
-### Custom profile keys
-
-Any timelapse parameter above can be stored in a custom profile:
-
-```
-/astro profile add milky-way interval=25 duration=7200 iso=6400 exposure=20 delay_start=300
-```
+Any of these can be stored in a profile with `/astro profile add`.
 
 ---
 
 ## Common workflows
 
-### Sunset timelapse (holy grail)
+### Sunset into night
 
-1. Set up camera, point west, focus at infinity
-2. Start 5–10 min before golden hour:
-   ```
-   /astro timelapse profile=timelapse-sunset
-   ```
-3. Note the run ID from the bot reply
-4. After 90 min, archive the session:
-   ```
-   /astro archive session <YYYYMMDD>
-   ```
-5. Render:
-   ```
-   /astro render <run_id>
-   ```
+1. Camera set up, pointing west, focused at infinity.
+2. At golden hour: `/astro capture profile=timelapse-sunset`
+3. Note the run ID in the reply.
+4. Afterwards: `/astro archive session <night>`
+5. Then: `/astro render <run id>`
 
-### Star field timelapse
+### Star field
 
-1. Camera in Manual, ISO 6400, widest aperture, focus at infinity
-2. Check 500-rule: for a 20mm lens, max ~25s exposure
-   ```
-   /astro timelapse profile=timelapse-stars
-   ```
-3. Or with 500-rule compliant exposure for your lens:
-   ```
-   /astro timelapse interval=30 duration=10800 iso=6400 exposure=20
-   ```
+1. Manual focus at infinity, widest aperture.
+2. Check the exposure against the 500 rule for your lens (section 10).
+3. `/astro capture profile=timelapse-stars`, or with your own numbers:
+   `/astro capture interval=30 duration=10800 iso=6400 exposure=20`
 
-### Deep sky single capture
+### A stack of long exposures
 
 ```
-/astro profile frames=30 exposure=120 iso=3200
-/astro capture
+/astro capture frames=30 exposure=120 iso=3200
 ```
 
-### Quick test before a session
+### A quick check before committing
 
 ```
-/astro preview exposure=30 iso=3200
+/astro preview exposure=15 iso=3200
 ```
 
-Check the preview for framing, focus, and that no light pollution is ruining the frame.
+### A twilight profile for another place or season
 
-### Custom twilight for a specific location/season
-
-The built-in `timelapse-sunset` profile ramps for 50 minutes. If your twilight is faster (tropics) or slower (high latitude summer), adjust:
+The built-in sunset ramps for 50 minutes. Where twilight is quicker or slower,
+make your own and use it:
 
 ```
 /astro profile add tropical-sunset interval=6 duration=4200 iso_start=100 iso_end=3200 exposure_start=0.5 exposure_end=4 ramp_duration=2400
+/astro capture profile=tropical-sunset
 ```
 
-Then use it:
-```
-/astro timelapse profile=tropical-sunset
-```
+---
+
+# Known problems
+
+As of 2026-11-29. Each was reproduced, not guessed.
+
+- **`/astro battery` always fails.** It asks an INDI server on the Pi that is
+  never started ("Could not connect to INDI at localhost:7624").
+- **`/astro render` fails.** The Node-RED command has a mistake that stops it
+  as soon as it finds frames to render, and nothing is sent back.
+- **`/astro profiles` gets no reply in Telegram.** The Pi answers, but
+  Node-RED does not recognise the answer. The built-in list is in this guide;
+  the web console shows your own.
+- **`/astro defaults` on its own shows the active settings, not the
+  baseline.** `/astro camera` shows the baseline.
+- **`/astro sessions` shows run IDs, but `shots`, `archive session` and
+  `delete session` want the night.** Use the night as described in
+  [Two kinds of ID](#two-kinds-of-id), not the ID the list prints.
+- **`/astro profile load` with a timelapse profile jams the rig.** The next
+  bare `/astro capture` fails without a message and the Pi then answers
+  "Already capturing". `/astro abort` followed by `/astro defaults load`
+  clears it. Run timelapse profiles with `/astro capture profile=<name>`.
+
+Fixed on 2026-11-29: ISO ramps (the sunset, sunrise and blue-hour profiles)
+stopped before their first frame. They had never run.
