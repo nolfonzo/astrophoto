@@ -837,6 +837,30 @@ class INDIClient:
 # that defines a sensible ordinary frame. Override per-command as usual.
 PREVIEW_PROFILE = os.environ.get('PREVIEW_PROFILE', 'daylight')
 
+# The ISO values the camera accepts (1/3 stops) - the same ladder the capture
+# service offers on /isos.
+_ISO_STOPS = [100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250,
+              1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000, 10000, 12800,
+              16000, 20000, 25600, 32000]
+
+
+def _snap_iso(value):
+    """Nearest real ISO stop to a ramp's computed value, inside the camera's range.
+
+    An ISO ramp interpolates on a log curve, so most frames land between stops
+    (ISO 141, 283...). The nearest stop is chosen on the same log scale.
+
+    The ramp called this from the day it was written (b1659d7) but the function
+    was never added, so every ISO ramp - the sunset, sunrise and blue-hour
+    profiles - died with a NameError before its first frame, without a word to
+    Telegram. Found 2026-11-29 by running run_capture with the camera stubbed.
+    """
+    import math as _math
+    cfg = current_camera_cfg()
+    stops = [s for s in _ISO_STOPS if cfg['min_iso'] <= s <= cfg['max_iso']] or _ISO_STOPS
+    target = _math.log(max(float(value), 1.0))
+    return min(stops, key=lambda s: abs(_math.log(s) - target))
+
 _capturing = False
 _capture_lock = threading.Lock()
 _mqtt_client = None
