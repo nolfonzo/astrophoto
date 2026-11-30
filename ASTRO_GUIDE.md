@@ -30,6 +30,7 @@ listed under [Known problems](#known-problems).
   - [Your own profiles](#7-your-own-profiles)
   - [Reviewing and archiving shots](#8-reviewing-and-archiving-shots)
   - [Rendering a timelapse video](#9-rendering-a-timelapse-video)
+  - [When things go wrong](#12-when-things-go-wrong)
   - [Tips](#10-tips)
   - [The web console](#11-the-web-console)
 - [Reference](#reference)
@@ -96,14 +97,26 @@ and a small JSON file recording the ISO and exposure actually used.
 When the run finishes, the bot sends the last frame with a one-line summary.
 Frames are not sent one by one; ask for the latest with `/astro last`.
 
-- Up to 30 s, the exposure is set to the nearest shutter speed the camera
-  has (`/astro exposures` lists them). Over 30 s it uses bulb automatically.
-- A frame that fails is tried once more after 3 seconds before the run stops
-  with an error.
+- Up to 30 s, the exposure must be a shutter speed the camera has
+  (`/astro exposures` lists them); anything else is refused with the nearest
+  one named. Over 30 s it uses bulb automatically, for any number of seconds.
+- A frame takes its exposure plus about 4 seconds: the shutter, the download
+  and a pause for the camera to settle. A frame that changes ISO or shutter
+  speed takes about 4 seconds more.
 - `delay=S` adds a pause between the frames of a burst.
 
-**Stopping:** `/astro abort`. It stops between frames; an exposure already
-running finishes first.
+**When a frame fails** it is tried once more. If that fails too:
+
+- a single shot stops and tells you why;
+- a run of several frames skips that frame, says so, and carries on. It
+  stops only after three failed frames in a row.
+
+See [When things go wrong](#12-when-things-go-wrong) for what the rig does to
+get the camera back.
+
+**Stopping:** `/astro abort`. It stops between frames. A bulb exposure (over
+30 s) is closed straight away and the shortened frame is kept; a shorter
+exposure already running finishes first.
 
 **The active settings** are what a bare `/astro capture` uses:
 
@@ -142,8 +155,10 @@ has an `interval` **and** an end, either `frames` or `duration`:
 `duration=5400` is 90 minutes; the frame count is worked out for you (900).
 
 `interval` is the time from the start of one frame to the start of the next,
-not the gap between them. Keep it longer than the exposure plus a couple of
-seconds for the camera to save the frame.
+not the gap between them. **Make it at least the exposure plus 4 seconds.**
+If it is shorter the run still works, but the frames come as fast as the
+camera allows instead, the run takes longer than you asked, and the bot tells
+you so when it starts.
 
 Half a timelapse is refused, not guessed at: `duration` without `interval`, or
 `interval` without `frames` or `duration`, replies with an error. `frames` on
@@ -159,8 +174,8 @@ While it runs the bot sends one line per frame ("Frame 3/900 done · next in
 
 **Interval guide**
 
-- 5–6 s: fast clouds, golden hour
-- 10–15 s: ordinary day-to-night changes
+- 5–6 s: fast clouds, golden hour (exposures under a second)
+- 8–15 s: day-to-night changes
 - 25–30 s: stars and long night runs
 
 ---
@@ -193,8 +208,15 @@ reading it.
 
 This is what carries a timelapse from evening light into full night: the ISO
 and the shutter time change a little with every frame. Photographers call it
-exposure ramping, or a "holy grail" timelapse. (Bracketing is something else:
-several different exposures of the same moment.)
+exposure ramping, or a "holy grail" timelapse.
+
+**Ramping is not bracketing.** Ramping is one frame per moment, with the
+settings drifting across hundreds of frames so each one is correctly exposed
+as the light goes. Bracketing is several frames of the *same* moment at
+different exposures (say 2 stops under, normal, 2 stops over), to merge into
+one high-dynamic-range picture or to pick the best afterwards. This system
+ramps. It has no bracketing command; a bracket can be taken by hand as
+separate captures.
 
 The ready-made ones are profiles:
 
@@ -215,11 +237,14 @@ The ready-made ones are profiles:
 
 Both ramps follow a log curve, the way light itself changes: going from ISO
 100 to 200 takes as many frames as going from 1600 to 3200. Each frame's ISO
-is rounded to the nearest value the camera really has (100, 125, 160, 200 …
-32000), and the shutter time is kept inside the camera's limits.
+and shutter time are rounded to the nearest values the camera really has
+(ISO 100, 125, 160, 200 … 32000; shutter 0.5, 0.6, 0.8, 1 s …), so the ramp
+moves in steps of a third of a stop. The JSON file beside each frame records
+the values that frame was really shot at.
 
 So `timelapse-sunset` spends 50 minutes going from ISO 100 at 0.5 s to ISO
-3200 at 4 s, then holds there for the last 40 minutes of darkness.
+3200 at 4 s, then holds there for the last 40 minutes of darkness. It takes a
+frame every 8 seconds: 675 frames, 28 seconds of video.
 
 A ramp only applies to a timelapse (a capture with an interval).
 
@@ -253,8 +278,10 @@ Or name the active settings as they stand:
 /astro profile load m42          — make a profile the active settings
 ```
 
-`load` is for single-shot profiles. To run a timelapse profile, use
-`/astro capture profile=<name>` (see [Known problems](#known-problems)).
+After `load`, a plain `/astro capture` runs that profile, timelapse and ramp
+included. `/astro capture profile=<name>` does the same in one step and
+leaves the active settings alone. `/astro defaults load` goes back to the
+camera's baseline.
 
 Remove one with `/astro profile rm <name>`. Built-in profiles cannot be
 removed.
@@ -349,7 +376,7 @@ roughly half that again.
 
 **Twilight runs**
 
-- Start `timelapse-sunset` at golden hour; it runs 90 minutes.
+- Start `timelapse-sunset` at golden hour; it runs 90 minutes (675 frames).
 - `timelapse-blue-hour` is the 40-minute twilight window on its own.
 - If the light goes faster than the ramp, shorten `ramp_duration`.
 
@@ -358,7 +385,8 @@ roughly half that again.
 - `timelapse-night-sky`: 240 frames in 2 hours, 10 seconds of video at 24 fps.
 - `timelapse-stars`: 360 frames in 3 hours, 15 seconds of video.
 - The camera battery is small. For anything over an hour or two, power the
-  camera externally.
+  camera externally. `/astro battery` reads it, and a run warns once when it
+  drops to 20%.
 
 **While it runs**
 
@@ -379,6 +407,33 @@ the same network, including a phone hotspot with no internet. Archive and
 render still go through the site's server.
 
 `http://<the Pi's address>:8080/` lists the frames on the Pi.
+
+---
+
+## 12. When things go wrong
+
+The rig is meant to be left alone for hours. What it does by itself, and what
+it tells you:
+
+| What happened | What the rig does | What you see |
+|---|---|---|
+| One frame fails | Tries it again after 3 s, then skips it and carries on | "Frame 12/900 failed, carrying on: …" |
+| Three frames in a row fail | Stops the run | "Stopped at frame 14/900 after 3 failed frames in a row. Last reason: …" |
+| The camera restarts itself or is switched off and on | Opens a new connection (about 20 s) and carries on | Usually nothing; at most one skipped frame |
+| The camera is on USB but answers nothing | Cuts power to the Pi's USB ports for 6 s, which the camera takes as its cable being pulled, then reconnects | "The camera had stopped answering; its USB power was cycled and it is back." |
+| The camera is not on USB at all | Waits 30 s for it, per attempt | "No camera on USB. Is it switched on, with USB Connection set to PC Remote?" |
+| The mode dial is not on M | Refuses the frame | "The camera's mode dial is on 'A'. Turn it to M." |
+| The battery reaches 20% | Carries on | One "Camera battery is at 20%" line |
+| Something inside the bridge breaks | Ends the run, goes back to idle | "Capture stopped by an internal error: …" |
+
+The USB power cut affects everything plugged into the Pi's USB ports, not
+only the camera. It happens at most once every two minutes.
+
+If the camera still does not answer after all that, pull its USB cable out
+and put it back, or take its battery out for a few seconds. The power switch
+alone does not always do it.
+
+**After the run** the summary says how many frames failed, if any.
 
 ---
 
@@ -419,7 +474,7 @@ render still go through the site's server.
 | `/astro camera a6400\|a6700` | Switch body |
 | `/astro defaults frames=N exposure=S iso=N` | Change the camera's baseline settings |
 | `/astro defaults load` | Reset the active settings to the baseline |
-| `/astro battery` | Battery level (see Known problems) |
+| `/astro battery` | Battery level. Takes about 20 s if the camera has been idle |
 | `/astro limits` | Exposure and ISO limits |
 | `/astro exposures` | Valid shutter speeds |
 | `/astro isos` | Valid ISO values |
@@ -466,9 +521,9 @@ is not built.
 
 | Profile | Runs | Every | ISO | Exposure | Ramp |
 |---|---|---|---|---|---|
-| `timelapse-sunset` | 90 min | 6 s | 100 → 3200 | 0.5 s → 4 s | 50 min, then hold |
-| `timelapse-sunrise` | 90 min | 6 s | 3200 → 100 | 4 s → 0.5 s | 50 min, then hold |
-| `timelapse-blue-hour` | 40 min | 6 s | 400 → 1600 | 1 s → 3 s | 20 min, then hold |
+| `timelapse-sunset` | 90 min | 8 s | 100 → 3200 | 0.5 s → 4 s | 50 min, then hold |
+| `timelapse-sunrise` | 90 min | 8 s | 3200 → 100 | 4 s → 0.5 s | 50 min, then hold |
+| `timelapse-blue-hour` | 40 min | 8 s | 400 → 1600 | 1 s → 3 s | 20 min, then hold |
 | `timelapse-night-sky` | 2 hr | 30 s | 3200 | 15 s | none |
 | `timelapse-stars` | 3 hr | 30 s | 6400 | 20 s | none |
 | `timelapse-golden-hour` | 60 min | 5 s | 100 | 1/100 | none |
@@ -540,26 +595,9 @@ make your own and use it:
 
 As of 2026-11-30. Each was reproduced, not guessed.
 
-Found on 2026-11-30, the first tests with the a6400 attached:
-
-- **Every frame takes about 25 seconds, whatever the interval.** A 10 s
-  interval ran at 22 to 29 s per frame. The Pi opens a new connection to the
-  camera for each frame, and the camera stalls that connection for 20 s every
-  time. Any interval under about 30 s is not kept, so the built-in timelapse
-  profiles with 5 and 6 s intervals take four to five times their stated
-  length. One connection kept open for the run took 1.6 s per frame, 5 s with
-  an ISO change (measured by hand; the code does not do this yet).
-- **A 30 s exposure fails with "Exposure timed out".** Each frame is given 60 s
-  in total, and the 20 s stall plus setting the shutter leaves too little.
-  1/20 s works; 35 s (bulb) worked in August. Nothing between was tested.
-- **After that failure the camera stops answering** ("PTP Timeout") while
-  still showing on USB. It needs switching off and on; resetting the USB port
-  from the Pi did not help.
-
-- **`/astro battery` always fails.** It asks an INDI server on the Pi that is
-  never started ("Could not connect to INDI at localhost:7624").
 - **`/astro render` fails.** The Node-RED command has a mistake that stops it
-  as soon as it finds frames to render, and nothing is sent back.
+  as soon as it finds frames to render, and nothing is sent back. Until it is
+  fixed there is no MP4 from Telegram; the frames themselves are safe.
 - **`/astro profiles` gets no reply in Telegram.** The Pi answers, but
   Node-RED does not recognise the answer. The built-in list is in this guide;
   the web console shows your own.
@@ -568,10 +606,28 @@ Found on 2026-11-30, the first tests with the a6400 attached:
 - **`/astro sessions` shows run IDs, but `shots`, `archive session` and
   `delete session` want the night.** Use the night as described in
   [Two kinds of ID](#two-kinds-of-id), not the ID the list prints.
-- **`/astro profile load` with a timelapse profile jams the rig.** The next
-  bare `/astro capture` fails without a message and the Pi then answers
-  "Already capturing". `/astro abort` followed by `/astro defaults load`
-  clears it. Run timelapse profiles with `/astro capture profile=<name>`.
+- **A timelapse sends one Telegram line per frame.** 675 for a sunset run.
+- **Not yet tried:** a run of more than a dozen frames, a run on battery, the
+  a6700, and the Chile rig with any of the changes below.
 
-Fixed on 2026-11-29: ISO ramps (the sunset, sunrise and blue-hour profiles)
-stopped before their first frame. They had never run.
+## Fixed
+
+2026-11-30, all tested with the a6400 attached:
+
+- Every frame took 22 to 29 s because the Pi opened a new connection to the
+  camera each time, and this camera stalls that for 20 s. One connection is
+  now kept open: a frame takes its exposure plus about 4 s.
+- A 30 s exposure failed and left the camera answering nothing until its
+  cable was pulled. Exposures of 30 s and bulb exposures over 30 s work.
+- Exposure ramps asked for shutter speeds the camera does not have and would
+  have stopped at the second frame. They are rounded to real speeds.
+- One failed frame ended the whole run, with "Exposure timed out" whatever
+  the cause. See [When things go wrong](#12-when-things-go-wrong).
+- `/astro battery` always failed. It works.
+- `/astro profile load` with a timelapse profile jammed the rig on the next
+  capture. It now runs that timelapse.
+- The ramped profiles had a 6 s interval they could not keep at 3 to 4 s
+  exposures. They are 8 s.
+
+2026-11-29: ISO ramps (the sunset, sunrise and blue-hour profiles) stopped
+before their first frame. They had never run.

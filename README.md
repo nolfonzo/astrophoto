@@ -14,7 +14,7 @@ cabin). Nothing in it is site-specific.
 
 ```
                          Raspberry Pi 4 (this repo, Docker)
-Sony a6400 ──USB──►  indiserver      gphoto2 capture service      :7625
+Sony a6400 ──USB──►  indiserver      capture service (libgphoto2) :7625
                      mqtt-bridge     MQTT commands → captures
                      mosquitto       the Pi's own broker           :1883, :9001 (websockets)
                      fileserver      frames + web console          :8080
@@ -37,15 +37,50 @@ Sony a6400 ──USB──►  indiserver      gphoto2 capture service      :762
 
 | Container | What it does | Port |
 |---|---|---|
-| `indiserver` | Capture service: drives the camera with gphoto2, extracts a JPEG preview from each raw frame | 7625 |
+| `indiserver` | Capture service: the only thing that talks to the camera. Holds one libgphoto2 session open, takes frames, extracts a JPEG preview from each raw file | 7625 |
 | `astrophoto-mqtt` | The bridge: turns MQTT commands into capture runs (bursts, timelapses, ramps, profiles) | — |
 | `astrophoto-mosquitto` | MQTT broker on the Pi | 1883, 9001 |
 | `astrophoto-files` | nginx: the frames in `shots/`, a JSON listing at `/list/`, the console at `/console/` | 8080 |
 
-The `indiserver` name is historical. Capture is gphoto2 only: a discrete
-shutter speed up to 30 s, `gphoto2` bulb above that. The image also carries
-the INDI drivers for the camera and for Sky-Watcher mounts, but no INDI server
-is started.
+The `indiserver` name is historical: no INDI server is started. The image
+carries the INDI drivers for Sky-Watcher mounts for later.
+
+### How the camera is driven
+
+Measured on the a6400; the reasons are in the docstring of
+`indiserver/capture_service.py`.
+
+- **One session, kept open.** Opening a session costs 20 s on this camera. A
+  frame in an open session takes its exposure plus about 4 s. A session
+  nobody has used for 5 minutes is closed.
+- **A pause after every frame** until the camera has reported nothing for a
+  second. Pressing the shutter sooner makes the a6400 restart itself.
+- **Nothing is ever killed.** A session cut off without being closed leaves
+  the camera on USB but answering nothing.
+- **Recovery.** A dead session is reopened. A camera that is on USB but
+  answers nothing gets its USB power cut for 6 s with `uhubctl`, which is the
+  only thing short of pulling the cable that brings it back. On a Pi 4 that
+  switches all four ports together.
+- Up to 30 s the camera times the exposure; above that the service holds the
+  shutter open itself (bulb).
+
+### The base image
+
+`indiserver/Dockerfile` builds on `astrophoto-indiserver-base:2026-08`, an
+image, not a recipe. The recipe (`Dockerfile.base`) used the INDI PPA, which
+has stopped publishing for Ubuntu 22.04: it still builds, but with libgphoto2
+2.5.27, on which the a6400 cannot take exposures of 30 s or more. The working
+image has libgphoto2 2.5.31 and INDI 2.2.2.
+
+- It exists on `pi4-astro-oz`, and as a file:
+  `~/astro-images/astrophoto-indiserver-base-2026-08.tar.gz` on that Pi and
+  on `minipc-wsl` (sha256 `82027f06b4cb…`).
+- On a rig that does not have it: `docker load < astrophoto-indiserver-base-2026-08.tar.gz`
+  before building. Without it the build fails, on purpose.
+- A rig whose own `astrophoto-indiserver` image was built while the PPA still
+  worked can use that instead: check `docker run --rm --entrypoint dpkg
+  astrophoto-indiserver -l libgphoto2-6` says 2.5.31, then
+  `docker tag astrophoto-indiserver astrophoto-indiserver-base:2026-08`.
 
 ## Requirements
 
@@ -62,6 +97,9 @@ git clone https://github.com/nolfonzo/astrophoto.git
 cd astrophoto
 bash setup.sh
 ```
+
+On a new rig, load the camera base image first (see
+[The base image](#the-base-image)); the build stops without it.
 
 `setup.sh` installs Docker if it is missing, asks for the hostname, timezone
 and how many frames to keep, creates `.env`, `config/` and `shots/`, builds
@@ -80,6 +118,13 @@ script is bind-mounted as a single file, so after a pull that changes
 |---|---|---|
 | `TZ` | `Australia/Sydney` | Timezone for frame names and logs |
 | `SHOTS_KEEP` | `200` | Raw frames kept on the Pi before older nights are deleted |
+| `MAX_FAILED_FRAMES` | `3` | Failed frames in a row that end a run |
+| `LOW_BATTERY_PERCENT` | `20` | Camera battery level that draws one warning per run |
+| `SESSION_IDLE_S` | `300` | Seconds before an unused camera session is closed |
+| `USB_POWER_CYCLE_HUBS` | `2 1-1` | Hubs `uhubctl` switches to revive a stuck camera (Pi 4). Empty to disable |
+
+Only the first three are passed through by `docker-compose.yml` today; the
+rest take their defaults unless added there.
 | `MQTT_PREFIX` | `astrophoto` | Topic prefix |
 
 `config/`:
@@ -134,7 +179,8 @@ All topics are under `astrophoto/`. Payloads are JSON.
 
 `query/status`, `query/camera`, `query/profile`, `query/profiles`,
 `query/exposures`, `query/isos`, `query/last`, `query/archive` (`{"id": "last"}`
-or a frame ID), `query/battery`.
+or a frame ID), `query/battery` (asks the capture service; about 20 s if no
+session is open).
 
 ### What the Pi publishes
 
@@ -143,9 +189,9 @@ or a frame ID), `query/battery`.
 | `status` | State changes: `idle`, `capturing` (with frame and total), `waiting` |
 | `event/frame` | A frame is saved |
 | `event/preview` | Its preview is ready (path on the Pi) |
-| `event/complete` | The run finished (a timelapse carries its `run_id`) |
+| `event/complete` | The run finished (a timelapse carries its `run_id`; `frames_failed` if any were skipped) |
 | `event/aborted` | The run was aborted |
-| `event/info` | Progress lines, the run ID, confirmations |
+| `event/info` | Progress lines, the run ID, confirmations, a skipped frame, a low battery, a camera that had to be revived |
 | `event/error` | Anything refused or failed, with the reason |
 | `event/camera`, `event/profile`, `event/profiles`, `event/defaults`, `event/exposures`, `event/isos`, `event/archive`, `event/battery` | Replies to the commands and queries above |
 
@@ -170,9 +216,6 @@ The Star Adventurer 2i is not controlled. What exists:
   (`indi_staradventurer2i_telescope` among them)
 - nothing starts them, and the bridge has no mount commands
 - `/astro track` in Telegram replies "Mount not connected yet"
-
-`query/battery` depends on the same INDI server that is never started, so it
-always fails. See Known problems in the guide.
 
 ## Leftovers
 

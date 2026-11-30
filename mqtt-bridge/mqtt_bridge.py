@@ -83,6 +83,14 @@ SHARED_PROFILES_FILE = os.environ.get('SHARED_PROFILES_FILE',
 # seconds, then hold at the end values for the remainder - so sunset ramps from
 # daylight to dark over 50 min, then sits at ISO 3200 / 4s for the final 40.
 # Fixed profiles omit the *_start/*_end keys entirely.
+#
+# Intervals: a frame takes its exposure plus about 4 s on the a6400 (shutter,
+# download, and the wait for the camera to go quiet; measured 2026-11-30), and
+# about 8 s on the frames where a ramp changes a setting. The ramped profiles
+# reach 3-4 s exposures, so they run at 8 s: at 6 s the dark end of the run
+# could not keep its interval and the run stretched.
+FRAME_OVERHEAD_S = float(os.environ.get('FRAME_OVERHEAD_S', '4'))
+
 _BUILTIN_PROFILES = {
     # ---- single shot: no interval, so these take one frame ----
     'daylight':    {'frames': 1, 'exposure': 0.002,  'iso': 100},   # 1/500, bright sun
@@ -95,19 +103,19 @@ _BUILTIN_PROFILES = {
 
     # ---- timelapse: interval + a bound, so these run a sequence ----
     'timelapse-sunset': {
-        'duration': 5400, 'interval': 6,
+        'duration': 5400, 'interval': 8,
         'iso_start': 100, 'iso_end': 3200,
         'exposure_start': 0.5, 'exposure_end': 4,
         'ramp_duration': 3000,
     },
     'timelapse-sunrise': {
-        'duration': 5400, 'interval': 6,
+        'duration': 5400, 'interval': 8,
         'iso_start': 3200, 'iso_end': 100,
         'exposure_start': 4, 'exposure_end': 0.5,
         'ramp_duration': 3000,
     },
     'timelapse-blue-hour': {
-        'duration': 2400, 'interval': 6,
+        'duration': 2400, 'interval': 8,
         'iso_start': 400, 'iso_end': 1600,
         'exposure_start': 1, 'exposure_end': 3,
         'ramp_duration': 1200,
@@ -1120,6 +1128,13 @@ def _run_capture(params):
         if ramp_duration > 0 and (doing_iso_ramp or doing_exp_ramp):
             ramp_info += f' (ramp {int(ramp_duration//60)}m then hold)'
         pub('event/info', {'message': f'Timelapse run ID: {session_ts} · {frames} frames · {interval:.0f}s interval{ramp_info}'})
+        longest = max(exposure, exp_start, exp_end) if doing_exp_ramp else exposure
+        if longest + FRAME_OVERHEAD_S > interval:
+            actual = longest + FRAME_OVERHEAD_S
+            pub('event/info', {'message': (
+                f'\u26a0\ufe0f A {_fmt_exposure(longest)} s exposure takes about {actual:.0f} s a frame, '
+                f'longer than the {interval:.0f} s interval. Frames will be about {actual:.0f} s apart '
+                f'and the run about {frames * actual / 60:.0f} min instead of {frames * interval / 60:.0f}.')})
 
     # --- Delayed start ---
     if delay_start > 0:

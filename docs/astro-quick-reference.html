@@ -4,12 +4,12 @@
 <style>
   @page { size: A4; margin: 12mm 11mm; }
   * { box-sizing: border-box; }
-  body { font: 8.35pt/1.4 "DejaVu Sans", Arial, sans-serif; color: #111; margin: 0; }
-  header { border-bottom: 2.17pt solid #1a3a5c; padding-bottom: 3.48pt; margin-bottom: 7.83pt; }
+  body { font: 8.35pt/1.36 "DejaVu Sans", Arial, sans-serif; color: #111; margin: 0; }
+  header { border-bottom: 2.17pt solid #1a3a5c; padding-bottom: 3.48pt; margin-bottom: 6pt; }
   h1 { font-size: 14.79pt; margin: 0 0 0.87pt; letter-spacing: -0.26pt; color: #1a3a5c; }
   .sub { font-size: 7.48pt; color: #667; }
   .cols { columns: 2; column-gap: 9mm; column-rule: 0.35pt solid #dde; }
-  section { break-inside: avoid; margin-bottom: 6.96pt; }
+  section { break-inside: avoid; margin-bottom: 5.4pt; }
   h2 { font-size: 7.83pt; text-transform: uppercase; letter-spacing: 0.61pt; color: #1a3a5c;
        margin: 0 0 2.61pt; padding-bottom: 1.74pt; border-bottom: 0.61pt solid #ccd; }
   table { width: 100%; border-collapse: collapse; }
@@ -49,8 +49,10 @@
 <tr><td class="c">/astro abort</td><td class="d">Stop the run</td></tr>
 <tr><td class="c">/astro status</td><td class="d">State, camera, active profile</td></tr>
 </table>
-<div class="note"><b>Abort waits.</b> It stops between frames &mdash; an exposure
-already running finishes first.</div>
+<div class="note"><b>A frame takes its exposure + about 4&thinsp;s.</b> Make
+<code>interval</code> at least that, or the run stretches (the bot says so).<br>
+<b>Abort</b> stops between frames. A bulb exposure (over 30&thinsp;s) closes at
+once and the short frame is kept.</div>
 </section>
 
 <section>
@@ -80,45 +82,52 @@ already running finishes first.</div>
 </table>
 <table class="grid" style="margin-top:4pt">
 <tr><th>Timelapse</th><th>Run</th><th>Every</th><th>ISO</th><th>Exp</th></tr>
-<tr><td>timelapse-sunset</td><td>90 min</td><td>6 s</td><td>100&rarr;3200</td><td>0.5&rarr;4 s</td></tr>
-<tr><td>timelapse-sunrise</td><td>90 min</td><td>6 s</td><td>3200&rarr;100</td><td>4&rarr;0.5 s</td></tr>
-<tr><td>timelapse-blue-hour</td><td>40 min</td><td>6 s</td><td>400&rarr;1600</td><td>1&rarr;3 s</td></tr>
+<tr><td>timelapse-sunset</td><td>90 min</td><td>8 s</td><td>100&rarr;3200</td><td>0.5&rarr;4 s</td></tr>
+<tr><td>timelapse-sunrise</td><td>90 min</td><td>8 s</td><td>3200&rarr;100</td><td>4&rarr;0.5 s</td></tr>
+<tr><td>timelapse-blue-hour</td><td>40 min</td><td>8 s</td><td>400&rarr;1600</td><td>1&rarr;3 s</td></tr>
 <tr><td>timelapse-night-sky</td><td>2 hr</td><td>30 s</td><td>3200</td><td>15 s</td></tr>
 <tr><td>timelapse-stars</td><td>3 hr</td><td>30 s</td><td>6400</td><td>20 s</td></tr>
 <tr><td>timelapse-golden-hour</td><td>60 min</td><td>5 s</td><td>100</td><td>0.01 s</td></tr>
 </table>
-<div class="note">The <code>timelapse-</code> prefix is only a label. What makes
-a run a sequence is the interval it carries, plus a bound &mdash; frames or
-duration. Partial timing is rejected, not guessed.</div>
+<div class="note">A run is a timelapse when it has an <code>interval</code> and an
+end (<code>frames</code> or <code>duration</code>). Half of that is refused, not
+guessed. The <code>timelapse-</code> prefix is only a label.</div>
 </section>
 
 <section>
-<h2>Exposure ramping</h2>
+<h2>Day to night: exposure ramping</h2>
+<div class="note">
+<b>Ramping</b> is one frame per moment. Across the run the ISO and shutter time
+drift, a third of a stop at a time, so every frame stays correctly exposed as
+the light goes. This is the dusk-into-night timelapse:
+<code>/astro capture profile=timelapse-sunset</code><br>
+<b>Bracketing</b> is something else: several frames of the <i>same</i> moment at
+different exposures, merged later into one HDR picture. Not built in.
+</div>
 <table>
 <tr><td class="c">iso_start= iso_end=</td><td class="d">ISO across the ramp</td></tr>
-<tr><td class="c">exposure_start= exposure_end=</td><td class="d">Exposure across the ramp</td></tr>
-<tr><td class="c">ramp_duration=S</td><td class="d">Ramp, then hold at the end values</td></tr>
+<tr><td class="c">exposure_start= exposure_end=</td><td class="d">Shutter time across the ramp</td></tr>
+<tr><td class="c">ramp_duration=S</td><td class="d">Ramp for S seconds, then hold</td></tr>
 </table>
-<div class="note">Works on any profile or command. Ramps logarithmically, so
-100&rarr;200 takes the same frames as 1600&rarr;3200.</div>
 </section>
 
 <section>
-<h2>From capture to video</h2>
+<h2>From timelapse to video</h2>
 <div class="note">
-<span class="flow">capture &rarr; archive session &rarr; render</span><br><br>
-Frames land on the Pi. <b>Archiving is manual</b>, and it moves the frames off
-the Pi. Past 200 frames the Pi deletes older nights (never the latest).<br>
-<b>Run id</b> = <code>YYYYMMDD_HHMMSS</code>, sent when a timelapse starts.
+<b>1.</b> <code>/astro capture profile=timelapse-sunset</code> &mdash; the bot replies
+with the <b>run id</b> (<code>YYYYMMDD_HHMMSS</code>). Keep it.<br>
+<b>2.</b> When it finishes: <code>/astro archive session &lt;night&gt;</code>
+<b>moves</b> the frames from the Pi to the server.<br>
+<b>3.</b> <code>/astro render &lt;run id&gt;</code> stitches the previews into an MP4
+at 24&thinsp;fps (675 frames = 28&thinsp;s). <i>Render is not working yet.</i><br>
 <b>Night</b> = <code>YYYYMMDD</code> of the morning it ends (noon to noon).
+Past 200 frames the Pi deletes older nights, never the latest.
 </div>
 <table>
 <tr><td class="c">/astro sessions</td><td class="d">Runs on the Pi, by run id</td></tr>
 <tr><td class="c">/astro shots &lt;night&gt;</td><td class="d">Frames + thumbnails</td></tr>
-<tr><td class="c">/astro archive session &lt;night&gt;</td><td class="d">Move a night to the server</td></tr>
 <tr><td class="c">/astro archive last | &lt;frame&gt;</td><td class="d">Archive one frame</td></tr>
 <tr><td class="c">/astro archived <span class="opt">[night]</span></td><td class="d">Browse the archive</td></tr>
-<tr><td class="c">/astro render &lt;run id&gt;</td><td class="d">Stitch a run into MP4</td></tr>
 <tr><td class="c">/astro delete session &lt;night&gt; <span class="opt">confirm</span></td><td class="d">Delete from the Pi</td></tr>
 <tr><td class="c">/astro delete all <span class="opt">confirm</span></td><td class="d">Delete everything</td></tr>
 </table>
@@ -131,7 +140,7 @@ the Pi. Past 200 frames the Pi deletes older nights (never the latest).<br>
 <tr><td class="c">/astro camera a6400|a6700</td><td class="d">Switch body</td></tr>
 <tr><td class="c">/astro defaults <span class="opt">k=v</span></td><td class="d">Per-camera baseline</td></tr>
 <tr><td class="c">/astro defaults load</td><td class="d">Reset active to baseline</td></tr>
-<tr><td class="c">/astro battery</td><td class="d">Battery level</td></tr>
+<tr><td class="c">/astro battery</td><td class="d">Battery level (a run warns at 20%)</td></tr>
 <tr><td class="c">/astro limits</td><td class="d">Exposure and ISO limits &mdash; outside them is an error, never a silent clamp</td></tr>
 <tr><td class="c">/astro exposures</td><td class="d">Valid shutter speeds</td></tr>
 <tr><td class="c">/astro isos</td><td class="d">Valid ISO values</td></tr>
@@ -149,18 +158,26 @@ the Pi. Past 200 frames the Pi deletes older nights (never the latest).<br>
 </section>
 
 <section>
+<h2>If something goes wrong</h2>
+<div class="note">
+<b>A failed frame</b> is retried, then skipped; the run carries on and stops
+only after 3 in a row.<br>
+<b>A camera that stops answering</b> is revived by the Pi cutting USB power
+for 6&thinsp;s. The bot tells you when it has.<br>
+<b>&ldquo;No camera on USB&rdquo;:</b> camera on, dial on M, PC Remote. Then
+pull the USB cable and put it back.
+</div>
+</section>
+
+<section>
 <h2>Rules of thumb</h2>
 <div class="note">
 <b>500 rule.</b> Star trails start at &asymp; 500 &divide; (focal &times; 1.5)
-on this APS-C body &mdash; the crop factor is easy to forget. 20&thinsp;mm
-&rarr; ~17&thinsp;s, not 25.<br>
-<b>NPF is stricter.</b> For pin-point stars at 100%, 20&thinsp;mm f/2.8
-&rarr; ~11&thinsp;s. The 500 rule was written for film.<br>
+on this APS-C body: 16&thinsp;mm &rarr; ~21&thinsp;s, 20&thinsp;mm &rarr; ~17&thinsp;s.
+For pin-point stars at 100%, about half that.<br>
 <b>Bulb is automatic</b> above 30&thinsp;s.<br>
-<b>Day to night</b> is exposure ramping, not bracketing:
-<code>profile=timelapse-sunset</code>.<br>
 <b>Mount control is not implemented</b> &mdash; <code>/astro track</code> says so.<br>
-<b>Not working yet:</b> <code>battery</code>, <code>render</code>, and the reply to
+<b>Not working yet:</b> <code>render</code> and the reply to
 <code>profiles</code>. See the guide.
 </div>
 </section>
@@ -169,5 +186,5 @@ on this APS-C body &mdash; the crop factor is easy to forget. 20&thinsp;mm
 
 <footer>
   <span>Each frame: ARW + JPEG preview + JSON sidecar &rarr; shots/ on the Pi &middot; browse at :8080 &middot; console at :8080/console/</span>
-  <span>29 Nov 2026</span>
+  <span>30 Nov 2026</span>
 </footer>
