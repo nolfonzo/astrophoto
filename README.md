@@ -200,7 +200,20 @@ answered with `event/error`; it is never changed to something else.
 
 ## Testing
 
-Two scripts, both run on the Pi.
+Three scripts.
+
+```bash
+python3 test_bridge.py
+```
+
+checks the bridge's own logic with the camera and the broker replaced by
+stubs: the run loop, ramps, what happens when frames fail, abort, the
+clean-up of old nights, deleting, and malformed input. It runs anywhere with
+python3 and `paho-mqtt` (not on the Pi itself, which has neither outside the
+containers) and takes a few seconds. Run it before pushing a change to
+`mqtt_bridge.py`.
+
+The other two run on the Pi.
 
 ```bash
 bash test_mqtt.sh

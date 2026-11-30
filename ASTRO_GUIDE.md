@@ -607,10 +607,41 @@ As of 2026-11-30. Each was reproduced, not guessed.
   `delete session` want the night.** Use the night as described in
   [Two kinds of ID](#two-kinds-of-id), not the ID the list prints.
 - **A timelapse sends one Telegram line per frame.** 675 for a sunset run.
-- **Not yet tried:** a run of more than a dozen frames, a run on battery, the
-  a6700, and the Chile rig with any of the changes below.
+- **The Pi deletes older nights once it holds more than 200 frames**, whether
+  or not they were archived, and one sunset run is 675. It never deletes the
+  latest night and now says what it deleted, but on a trip of two nights the
+  second night's first finished run removes the first night. Until this rule
+  changes, raise `SHOTS_KEEP` in `.env` before a trip.
+- **The web console gets timelapses wrong.** Its "Duration (min)" is sent as
+  seconds, a ramped profile loaded there runs without its ramp, and saving
+  over an existing profile stores the wrong settings. Single shots and
+  bursts from it are fine. Use Telegram for timelapses for now.
+- **`/astro shots` and `/astro archived` print the same frame ID for every
+  frame of a run** (always ending `_1`). The IDs the bot sends as frames are
+  taken are right.
+- **Not yet tried:** a real dusk run outdoors, a run on battery, the a6700,
+  and the Chile rig with any of the changes below.
 
 ## Fixed
+
+2026-11-30, from an independent read of the code (tested with the camera
+stubbed, then on the rig):
+
+- A stray raw file in `shots/` made the clean-up delete the run that had
+  just finished instead of an old night.
+- `/astro abort` followed quickly by a new capture left two runs sharing the
+  camera. A new run now waits for the old one to finish its frame.
+- A saved profile with a value that was not a number broke `/astro profiles`
+  and the console's list for good. Values are checked when saved, and
+  `1/500` is accepted as a shutter speed.
+- A mistyped profile name took a frame at the active settings. It is an
+  error.
+- `/astro archive <frame>` archived the settings file instead of the raw
+  frame about half the time.
+- `/astro status` during a run showed no frame number. It does, with the
+  free space on the card. A full card stops a run with that reason.
+- Timing no longer depends on the Pi's clock, which has no battery and can
+  jump when the internet appears.
 
 2026-11-30, all tested with the a6400 attached:
 
