@@ -180,7 +180,11 @@ def _seconds_of(choice):
         return None
 
 
-_last_power_cycle = 0.0
+# Every duration in this file is measured with time.monotonic(). The Pi has no
+# clock of its own: the first time sync after a hotspot appears can move the
+# wall clock by months, which would close a bulb exposure early or hold it
+# open, and skip the drain that keeps the camera from restarting.
+_last_power_cycle = None
 
 
 def _power_cycle_usb():
@@ -195,20 +199,29 @@ def _power_cycle_usb():
     global _last_power_cycle
     if not USB_POWER_HUBS or not shutil.which('uhubctl'):
         return False
-    if time.time() - _last_power_cycle < USB_POWER_MIN_GAP_S:
+    if _last_power_cycle is not None and time.monotonic() - _last_power_cycle < USB_POWER_MIN_GAP_S:
         log.warning('USB power was cycled less than two minutes ago; not again yet')
         return False
-    _last_power_cycle = time.time()
+    _last_power_cycle = time.monotonic()
     log.warning(f'Cycling USB power on hubs {" ".join(USB_POWER_HUBS)} for {USB_POWER_OFF_S:.0f}s')
+    switched = 0
     try:
         for hub in USB_POWER_HUBS:
-            subprocess.run(['uhubctl', '-l', hub, '-a', '0'], capture_output=True, timeout=20)
+            r = subprocess.run(['uhubctl', '-l', hub, '-a', '0'], capture_output=True, text=True, timeout=20)
+            if r.returncode == 0:
+                switched += 1
+            else:
+                log.warning(f'uhubctl could not switch hub {hub} off: {(r.stderr or r.stdout).strip()[:200]}')
         time.sleep(USB_POWER_OFF_S)
     finally:
         for hub in reversed(USB_POWER_HUBS):
-            subprocess.run(['uhubctl', '-l', hub, '-a', '1'], capture_output=True, timeout=20)
+            r = subprocess.run(['uhubctl', '-l', hub, '-a', '1'], capture_output=True, text=True, timeout=20)
+            if r.returncode != 0:
+                log.error(f'uhubctl could not switch hub {hub} back ON: {(r.stderr or r.stdout).strip()[:200]}')
     time.sleep(3)
-    return True
+    if not switched:
+        log.error('USB power was not cycled: uhubctl failed on every hub')
+    return switched > 0
 
 
 class Session:
@@ -237,7 +250,7 @@ class Session:
         return self._cam is not None
 
     def _wait_for_camera(self):
-        deadline = time.time() + CAMERA_WAIT_S
+        deadline = time.monotonic() + CAMERA_WAIT_S
         while True:
             try:
                 found = self.detect()
@@ -246,21 +259,26 @@ class Session:
                 log.warning(f'USB scan failed: {e}')
             if found:
                 return found[0]
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 raise CameraError('No camera on USB. Is it switched on, with '
                                   'USB Connection set to PC Remote?')
             time.sleep(2)
 
     def _init(self, model):
-        t0 = time.time()
+        t0 = time.monotonic()
         cam = gp.Camera()
         cam.init()
         self._cam = cam
+        try:
+            self._drain()
+        except gp.GPhoto2Error:
+            # Opened but already not answering: do not leave it looking open.
+            self.close('would not answer straight after opening')
+            raise
         self.info.update(session='open', model=model, last_error=None)
-        log.info(f'Session opened with {model} in {time.time()-t0:.1f}s')
-        self._drain()
+        log.info(f'Session opened with {model} in {time.monotonic()-t0:.1f}s')
         self._refresh_info()
-        self.last_used = time.time()
+        self.last_used = time.monotonic()
 
     def open(self):
         if self._cam is not None:
@@ -340,12 +358,12 @@ class Session:
         Returns any files it announced meanwhile. See the module docstring:
         this is what stops the next shutter press restarting the camera.
         """
-        start = last = time.time()
+        start = last = time.monotonic()
         files = []
-        while time.time() - last < DRAIN_QUIET_S and time.time() - start < DRAIN_MAX_S:
+        while time.monotonic() - last < DRAIN_QUIET_S and time.monotonic() - start < DRAIN_MAX_S:
             ev, data = self._cam.wait_for_event(200)
             if ev != gp.GP_EVENT_TIMEOUT:
-                last = time.time()
+                last = time.monotonic()
             if ev == gp.GP_EVENT_FILE_ADDED:
                 files.append((data.folder, data.name))
         return files
@@ -395,11 +413,11 @@ class Session:
         if mode != 'M':
             raise CameraError(f"The camera's mode dial is on '{mode}'. Turn it to M.")
         ss = 'Bulb' if bulb else self._shutter_choice(exposure)
-        t0 = time.time()
+        t0 = time.monotonic()
         changed = [n for n, v in (('shutterspeed', ss), ('iso', str(iso)))
                    if self._set(n, v)]
         if changed:
-            log.info(f'Set {", ".join(changed)} in {time.time()-t0:.1f}s')
+            log.info(f'Set {", ".join(changed)} in {time.monotonic()-t0:.1f}s')
         return ss
 
     # -- the two ways to take a frame --
@@ -420,20 +438,20 @@ class Session:
 
         files = []
         press(1)
-        opened = time.time()
+        opened = time.monotonic()
         try:
-            while time.time() - opened < seconds and not _abort.is_set():
+            while time.monotonic() - opened < seconds and not _abort.is_set():
                 ev, data = self._cam.wait_for_event(200)
                 if ev == gp.GP_EVENT_FILE_ADDED:
                     files.append((data.folder, data.name))
         finally:
             press(0)
-        held = time.time() - opened
-        closed = time.time()
+        held = time.monotonic() - opened
+        closed = time.monotonic()
         # The file is announced a second or two after the shutter closes;
         # allow as long again as the exposure in case the camera runs its own
         # dark frame (Long Exposure NR).
-        while not files and time.time() - closed < seconds + 60:
+        while not files and time.monotonic() - closed < seconds + 60:
             ev, data = self._cam.wait_for_event(500)
             if ev == gp.GP_EVENT_FILE_ADDED:
                 files.append((data.folder, data.name))
@@ -485,7 +503,7 @@ def _capture(exposure, iso, prefix, output, snap=False):
             log.warning('Session was dead; opening a new one')
 
     log.info(f'Exposing: shutterspeed={ss}{f" {seconds}s" if bulb else ""} iso={iso}')
-    t0 = time.time()
+    t0 = time.monotonic()
     try:
         if bulb:
             files, held = _session.shoot_bulb(seconds)
@@ -503,8 +521,8 @@ def _capture(exposure, iso, prefix, output, snap=False):
         _session.close(f'capture failed: {e}')
         raise CameraError(f'The camera failed during the exposure ({e}). '
                           f'It may be restarting.')
-    _session.last_used = time.time()
-    log.info(f'Frame done in {time.time()-t0:.1f}s: {", ".join(os.path.basename(p) for p in saved)}')
+    _session.last_used = time.monotonic()
+    log.info(f'Frame done in {time.monotonic()-t0:.1f}s: {", ".join(os.path.basename(p) for p in saved)}')
 
     jpegs = [f for f in saved if f.lower().endswith(('.jpg', '.jpeg'))]
     return (jpegs[0] if jpegs else saved[0]), float(seconds), iso
@@ -514,11 +532,11 @@ def _idle_closer():
     """Close a session nobody has used for IDLE_CLOSE_S."""
     while True:
         time.sleep(5)
-        if not _session.is_open() or time.time() - _session.last_used < IDLE_CLOSE_S:
+        if not _session.is_open() or time.monotonic() - _session.last_used < IDLE_CLOSE_S:
             continue
         if _lock.acquire(blocking=False):
             try:
-                if _session.is_open() and time.time() - _session.last_used >= IDLE_CLOSE_S:
+                if _session.is_open() and time.monotonic() - _session.last_used >= IDLE_CLOSE_S:
                     _session.close(f'idle {IDLE_CLOSE_S:.0f}s')
             finally:
                 _lock.release()
@@ -575,7 +593,7 @@ def _battery():
         try:
             _session.open()
             _session._refresh_info()
-            _session.last_used = time.time()
+            _session.last_used = time.monotonic()
         except gp.GPhoto2Error as e:
             _session.close(f'battery read failed: {e}')
             return {'ok': False, 'error': f'The camera did not answer ({e}).'}

@@ -35,7 +35,13 @@ field()  { echo "$REPLY_JSON" | python3 -c "import json,sys; print(json.load(sys
 exif()   { docker exec indiserver exiftool -s3 "-$2" "$1" 2>/dev/null; }
 faster() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<=b)}'; }
 
-usb_events() { sudo -n dmesg 2>/dev/null | grep -c -E 'usb .*(USB disconnect|new (high|full)-speed USB device)'; }
+# Prints nothing if the kernel log cannot be read, so the check is skipped
+# rather than passed without having looked.
+usb_events() {
+  local log
+  log=$(sudo -n dmesg 2>/dev/null) || return
+  echo "$log" | grep -c -E 'usb .*(USB disconnect|new (high|full)-speed USB device)'
+}
 USB0=$(usb_events)
 
 echo "=== camera test against $URL ==="

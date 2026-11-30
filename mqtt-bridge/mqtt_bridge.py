@@ -56,6 +56,8 @@ INDI_PORT   = int(os.environ.get('INDI_PORT', '7624'))
 CAMERA_DEV  = os.environ.get('CAMERA_DEVICE', 'GPhoto CCD')
 PROFILE_FILE  = os.environ.get('PROFILE_FILE',  '/config/profile.json')
 CAPTURE_SERVICE_PORT = int(os.environ.get('CAPTURE_SERVICE_PORT', '7625'))
+# Where frames live inside the container. Only the tests point it elsewhere.
+SHOTS_DIR = os.environ.get('SHOTS_DIR', '/shots')
 PROFILES_FILE = os.environ.get('PROFILES_FILE',
                                          '/config/profiles.json')
 # Presets promoted to travel between rigs. Tracked in the repo, so a good
@@ -150,7 +152,15 @@ def load_profiles():
 
 
 def describe_profile(p, is_builtin=False):
-    """One-line human summary of a timelapse profile, for the Telegram list."""
+    """One-line human summary of a profile. Never raises: it runs for every
+    profile on every listing, and one bad entry must not hide the rest."""
+    try:
+        return _describe_profile(clean_numbers(p), is_builtin)
+    except Exception as e:
+        return f'unreadable ({e})'
+
+
+def _describe_profile(p, is_builtin=False):
     bits = []
     if p.get('duration'):
         mins = float(p['duration']) / 60
@@ -220,6 +230,54 @@ def check_timelapse_params(params):
                    'duration=S or frames=N.')
 
 
+NUMERIC_KEYS = ('frames', 'exposure', 'iso', 'interval', 'duration', 'delay',
+                'delay_start', 'iso_start', 'iso_end', 'exposure_start',
+                'exposure_end', 'ramp_duration')
+
+
+def _num(value):
+    """A number from what a person or a form sent: 5, "5", 0.01, "1/100"."""
+    if isinstance(value, bool):
+        raise ValueError(f'{value!r} is not a number')
+    if isinstance(value, (int, float)):
+        return value
+    text = str(value).strip()
+    if '/' in text:
+        a, b = text.split('/', 1)
+        return float(a) / float(b)
+    f = float(text)
+    return int(f) if f.is_integer() and '.' not in text and 'e' not in text.lower() else f
+
+
+def clean_numbers(params):
+    """Return params with every numeric setting as a number.
+
+    Raises ValueError naming the first one that is not. Settings are stored
+    and shot as given, so one "abc" in a saved profile used to break every
+    later listing of the profiles.
+    """
+    out = dict(params)
+    for key in NUMERIC_KEYS:
+        if key in out and out[key] is not None:
+            try:
+                out[key] = _num(out[key])
+            except (ValueError, ZeroDivisionError):
+                raise ValueError(f'{key}={out[key]} is not a number')
+    return out
+
+
+def write_json(path, obj):
+    """Write JSON so that a power cut leaves the old file or the new one,
+    never half of one."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f'{path}.tmp'
+    with open(tmp, 'w') as fh:
+        json.dump(obj, fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
 def apply_profile(params):
     """Expand params['profile'] into the run's parameters.
 
@@ -227,18 +285,17 @@ def apply_profile(params):
     which you get, per the timelapse- convention above.
 
     Explicit parameters always win, so `profile=night-sky duration=10800`
-    extends the run without having to restate the rest. Returns the merged dict;
-    an unknown name is reported and the profile ignored rather than failing the
-    whole capture.
+    extends the run without having to restate the rest. Returns the merged dict.
+    An unknown name raises ValueError: a mistyped profile must not turn into a
+    frame at whatever the active settings happen to be.
     """
     name = str(params.get('profile', '')).strip()
     if not name:
         return params
     profiles = load_profiles()
     if name not in profiles:
-        pub('event/error', {'message': 'Unknown timelapse profile: ' + name
-                            + '. Available: ' + ', '.join(sorted(profiles))})
-        return params
+        raise ValueError('Unknown profile: ' + name
+                         + '. Available: ' + ', '.join(sorted(profiles)))
     merged = dict(profiles[name])
     merged.update({k: v for k, v in params.items() if k != 'profile'})
     merged['profile_name'] = name
@@ -310,9 +367,7 @@ def load_profile():
 
 def save_profile():
     try:
-        os.makedirs(os.path.dirname(PROFILE_FILE), exist_ok=True)
-        with open(PROFILE_FILE, 'w') as f:
-            json.dump(_profile, f, indent=2)
+        write_json(PROFILE_FILE, _profile)
     except Exception as e:
         log.error(f'Profile save error: {e}')
 
@@ -902,30 +957,40 @@ def _session_date_of(filename):
     return d.strftime('%Y%m%d')
 
 
-def _prune_shots(shots_dir='/shots'):
-    """Delete whole old sessions beyond SHOTS_KEEP — never prune the most recent session."""
+def _prune_shots(shots_dir=SHOTS_DIR, keep_session=None):
+    """Delete whole old nights once there are more than SHOTS_KEEP raw frames.
+
+    Never the most recent night, never the night `keep_session` (the run that
+    just finished), and never a file whose name carries no date: such a file
+    used to be filed under 'unknown', which sorts after every date, so it was
+    taken for the most recent night and tonight's frames were deleted in its
+    place. Whatever is deleted is announced, not just logged.
+    """
     import glob as _glob
     from collections import defaultdict
     raws = []
     for pat in ('*.ARW', '*.arw', '*.fits', '*.fit', '*.FITS'):
         raws.extend(_glob.glob(os.path.join(shots_dir, pat)))
     raws = [f for f in raws if '_preview' not in os.path.basename(f)]
-    if len(raws) <= SHOTS_KEEP:
-        return
-    # Group by session date; never delete the most recent session
     sessions = defaultdict(list)
     for f in raws:
-        s = _session_date_of(os.path.basename(f)) or 'unknown'
-        sessions[s].append(f)
-    sorted_sessions = sorted(sessions.keys())
-    if len(sorted_sessions) <= 1:
-        log.info(f'Prune: {len(raws)} raws exceed SHOTS_KEEP={SHOTS_KEEP} but only one session — skipping')
+        s = _session_date_of(os.path.basename(f))
+        if s:
+            sessions[s].append(f)
+    remaining = sum(len(v) for v in sessions.values())
+    if remaining <= SHOTS_KEEP:
         return
-    remaining = len(raws)
+    sorted_sessions = sorted(sessions.keys())
+    protected = {sorted_sessions[-1]}
+    if keep_session:
+        protected.add(keep_session)
     deleted = 0
-    for session in sorted_sessions[:-1]:   # never touch the most recent session
+    pruned = []
+    for session in sorted_sessions:
         if remaining <= SHOTS_KEEP:
             break
+        if session in protected:
+            continue
         for raw in sessions[session]:
             base = os.path.splitext(raw)[0]
             for path in [raw] + _glob.glob(base + '_*.jpg') + _glob.glob(base + '_*.jpeg') + _glob.glob(base + '.json'):
@@ -935,11 +1000,28 @@ def _prune_shots(shots_dir='/shots'):
                 except Exception as e:
                     log.warning(f'Prune: could not delete {path}: {e}')
             remaining -= 1
+        pruned.append(f'{session} ({len(sessions[session])} frames)')
         log.info(f'Pruned session {session} ({len(sessions[session])} raws)')
-    log.info(f'Prune complete: {deleted} files removed, {remaining} raws remaining')
+    if pruned:
+        log.info(f'Prune complete: {deleted} files removed, {remaining} raws remaining')
+        pub('event/info', {'message': (
+            f'\U0001f5d1 More than {SHOTS_KEEP} frames on the Pi: deleted the night'
+            f'{"s" if len(pruned) > 1 else ""} {", ".join(pruned)}. {remaining} frames remain.')})
 
 
-def find_frame_by_id(frame_id, shots_dir='/shots'):
+def free_gb(path=SHOTS_DIR):
+    import shutil as _shutil
+    try:
+        return _shutil.disk_usage(path).free / 1e9
+    except OSError:
+        return None
+
+
+FRAME_GB = float(os.environ.get('FRAME_MB', '26')) / 1000    # an a6400 raw + preview
+MIN_FREE_GB = float(os.environ.get('MIN_FREE_GB', '1'))      # stop a run below this
+
+
+def find_frame_by_id(frame_id, shots_dir=SHOTS_DIR):
     """Find a frame file by ID (HHMMSS_N) — scans shots dir for matching filename.
     Frame number in filenames is zero-padded to 4 digits; the ID uses unpadded N.
     """
@@ -950,30 +1032,66 @@ def find_frame_by_id(frame_id, shots_dir='/shots'):
         search = f'{time_part}_{frame_num.zfill(4)}'
     else:
         search = frame_id
-    candidates = [
+    candidates = sorted(
         f for f in _glob.glob(os.path.join(shots_dir, f'*{search}*'))
         if not f.endswith('_preview.jpg')
-    ]
-    if not candidates:
-        return None
-    fits = [f for f in candidates if f.lower().endswith(('.fits', '.fit'))]
-    return fits[0] if fits else candidates[0]
+    )
+    # The frame is its raw file. The JSON sidecar matches the same pattern and
+    # used to be returned about half the time, so "archive" moved the sidecar
+    # and left the raw behind.
+    for kinds in (('.fits', '.fit'), ('.arw',), ('.jpg', '.jpeg')):
+        hits = [f for f in candidates if f.lower().endswith(kinds)]
+        if hits:
+            return hits[0]
+    return None
 
 
 def abortable_sleep(seconds):
     """Sleep for seconds, checking abort flag every second. Returns True if completed, False if aborted."""
-    deadline = time.time() + seconds
-    while time.time() < deadline:
+    # monotonic: the Pi has no clock of its own, and the first time sync after
+    # a hotspot appears can move the wall clock by months in either direction.
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
         with _capture_lock:
             if not _capturing:
                 return False
-        time.sleep(min(1.0, deadline - time.time()))
+        time.sleep(max(0.0, min(1.0, deadline - time.monotonic())))
     return True
 
 
+_last_status = {'state': 'idle'}     # what a status query answers during a run
+_run_thread = None                   # the one run; a new one waits for it to exit
+
+
+def run_alive():
+    return _run_thread is not None and _run_thread.is_alive()
+
+
 def pub(subtopic, payload):
+    global _last_status
+    if subtopic == 'status':
+        _last_status = dict(payload)
     if _mqtt_client:
         _mqtt_client.publish(f'{MQTT_PREFIX}/{subtopic}', json.dumps(payload))
+
+
+def start_run(params):
+    """Start a run unless one is still going. Says why if it cannot.
+
+    'Busy' is the run's thread being alive, not a flag: abort clears the flag
+    at once, but the run only notices after its current frame, and a second
+    run started in that gap used to share the camera with the first.
+    """
+    global _capturing, _run_thread
+    with _capture_lock:
+        if run_alive():
+            pub('event/error', {'message': 'Already capturing' if _capturing else
+                                'The last run is still finishing its frame. Try again in a few seconds.'})
+            return False
+        _capturing = True
+        _run_thread = threading.Thread(target=run_capture, args=(params,), daemon=True)
+        _run_thread.start()
+    return True
 
 
 def capture_one_frame(output, prefix, iso, exposure, snap=False):
@@ -1048,7 +1166,13 @@ def _run_capture(params):
     global _capturing, _last_preview_path, _last_fits_path, _last_raw_path, _last_hq_jpeg_path, _last_known_mode
 
     # A named profile only supplies defaults; anything given explicitly wins.
-    params = apply_profile(params)
+    try:
+        params = clean_numbers(apply_profile(params))
+    except ValueError as e:
+        log.warning(str(e))
+        pub('event/error', {'message': str(e)})
+        pub('status', {'state': 'idle'})
+        return
 
     ok, err = check_timelapse_params(params)
     if not ok:
@@ -1059,7 +1183,9 @@ def _run_capture(params):
         pub('status', {'state': 'idle'})
         return
 
-    output = params.get('output', '/shots')
+    # Always /shots: listing, pruning, deleting and archiving look nowhere
+    # else, and the capture service writes as root wherever it is told.
+    output = SHOTS_DIR
     delay_start = float(params.get('delay_start', 0))
     delay = float(params.get('delay', 0))
     interval = float(params.get('interval', 0))  # seconds between frame starts (timelapse)
@@ -1118,6 +1244,19 @@ def _run_capture(params):
     os.makedirs(output, exist_ok=True)
     session_ts = time.strftime('%Y%m%d_%H%M%S')
 
+    free = free_gb(output)
+    if free is not None:
+        need = frames * FRAME_GB
+        if free < MIN_FREE_GB:
+            pub('event/error', {'message': f"The Pi's card has {free:.1f} GB free. Archive or delete frames first."})
+            pub('status', {'state': 'idle', 'camera': camera})
+            return
+        if need > free - MIN_FREE_GB:
+            fit = int(max(0, free - MIN_FREE_GB) / FRAME_GB)
+            pub('event/info', {'message': (
+                f"\u26a0\ufe0f {frames} frames need about {need:.0f} GB and the Pi's card has "
+                f'{free:.0f} GB free: room for about {fit}. The run will stop when the card is full.')})
+
     # Publish run ID for timelapse so user can reference it for rendering
     if interval > 0:
         ramp_info = ''
@@ -1128,7 +1267,7 @@ def _run_capture(params):
         if ramp_duration > 0 and (doing_iso_ramp or doing_exp_ramp):
             ramp_info += f' (ramp {int(ramp_duration//60)}m then hold)'
         pub('event/info', {'message': f'Timelapse run ID: {session_ts} · {frames} frames · {interval:.0f}s interval{ramp_info}'})
-        longest = max(exposure, exp_start, exp_end) if doing_exp_ramp else exposure
+        longest = max(exp_start, exp_end) if doing_exp_ramp else exposure
         if longest + FRAME_OVERHEAD_S > interval:
             actual = longest + FRAME_OVERHEAD_S
             msg = (f'\u26a0\ufe0f A {_fmt_exposure(longest)} s exposure takes about {actual:.0f} s a frame, '
@@ -1184,8 +1323,18 @@ def _run_capture(params):
                            'camera': camera, 'mode': mode,
                                        'exposure': frame_exposure, 'iso': frame_iso})
 
+            free = free_gb(output)
+            if free is not None and free < MIN_FREE_GB:
+                msg = (f"Stopped at frame {i}/{frames}: the Pi's card is full "
+                       f'({free:.1f} GB free). {frames_ok} frames were taken.')
+                log.error(msg)
+                pub('event/error', {'message': msg})
+                pub('status', {'state': 'idle', 'camera': camera})
+                return
+
             prefix = f'frame_{session_ts}_{i:04d}'
-            frame_start = time.time()
+            frame_start = time.time()          # wall clock: compared with file times
+            frame_t0 = time.monotonic()        # durations
             # Ramp values fall between the camera's shutter speeds; those are
             # snapped to the nearest one. A speed the user typed is not.
             result = capture_one_frame(output, prefix, frame_iso, frame_exposure,
@@ -1231,7 +1380,7 @@ def _run_capture(params):
                 log.error(f'Frame {i}/{frames} failed: {why}')
                 pub('event/info', {'message': f'\u26a0\ufe0f Frame {i}/{frames} failed, carrying on: {why}'})
                 if not last_of_run and interval > 0:
-                    gap = max(0.0, interval - (time.time() - frame_start))
+                    gap = max(0.0, interval - (time.monotonic() - frame_t0))
                     if gap > 0 and not abortable_sleep(gap):
                         pub('event/aborted', {'frame': i - 1, 'total': frames})
                         pub('status', {'state': 'idle', 'camera': camera})
@@ -1301,7 +1450,7 @@ def _run_capture(params):
             if i < frames:
                 if interval > 0:
                     # Timelapse mode: fixed frame-start-to-frame-start interval
-                    elapsed = time.time() - frame_start
+                    elapsed = time.monotonic() - frame_t0
                     gap = max(0.0, interval - elapsed)
                     if gap > 0:
                         pub('event/info', {'message': f'Frame {i}/{frames} done \u00b7 next in {gap:.0f}s'})
@@ -1337,7 +1486,7 @@ def _run_capture(params):
         pub('event/complete', complete_payload)
         pub('status', {'state': 'idle', 'camera': camera})
         log.info('Session complete')
-        _prune_shots(output)
+        _prune_shots(output, keep_session=_session_date_of(f'_{session_ts}_'))
     finally:
         with _capture_lock:
             _capturing = False
@@ -1346,21 +1495,30 @@ def _run_capture(params):
 # ---- MQTT callbacks ----
 
 def on_message(client, userdata, msg):
-    global _capturing
+    """Never raises. An exception here leaves paho's loop, the bridge sleeps
+    5 s and reconnects, and every command sent meanwhile is lost."""
     topic = msg.topic[len(MQTT_PREFIX) + 1:]
     try:
         payload = json.loads(msg.payload) if msg.payload else {}
     except Exception:
-        payload = {}
+        payload = None
+    if not isinstance(payload, dict):
+        log.warning(f'<- {topic}: not a JSON object: {msg.payload[:80]!r}')
+        pub('event/error', {'message': f'{topic}: the message must be a JSON object.'})
+        return
 
     log.info(f'<- {topic}: {payload}')
+    try:
+        handle_message(topic, payload)
+    except Exception as e:
+        log.exception(f'{topic} failed')
+        pub('event/error', {'message': f'{topic} failed: {type(e).__name__}: {e}'})
+
+
+def handle_message(topic, payload):
+    global _capturing
 
     if topic in ('command/capture', 'command/timelapse'):
-        with _capture_lock:
-            if _capturing:
-                pub('event/error', {'message': 'Already capturing'})
-                return
-            _capturing = True
         sequence_keys = ('interval', 'duration', 'frames')
         if (not payload.get('profile') and _current_profile.get('interval')
                 and not any(k in payload for k in sequence_keys)):
@@ -1369,7 +1527,7 @@ def on_message(client, userdata, msg):
             # Anything given explicitly still wins. A payload that sets its
             # own timing is left alone, so half a timelapse is still refused.
             payload = {**_current_profile, **payload}
-        threading.Thread(target=run_capture, args=(payload,), daemon=True).start()
+        start_run(payload)
 
     elif topic == 'command/abort':
         with _capture_lock:
@@ -1403,6 +1561,7 @@ def on_message(client, userdata, msg):
         pub('status', {'state': 'capturing' if _capturing else 'idle', 'camera': camera})
 
     elif topic in ('command/defaults', 'command/defaults/set'):
+        payload = clean_numbers(payload)
         camera = _profile.get('camera', _PROFILE_DEFAULTS['camera'])
         cam_defs = current_camera_defaults()
         for key in ('frames', 'exposure', 'iso'):
@@ -1424,6 +1583,7 @@ def on_message(client, userdata, msg):
         pub('event/profile', {'source': 'defaults', 'camera': camera, **_current_profile})
 
     elif topic == 'command/profile/set':
+        payload = clean_numbers(payload)
         for key in ('frames', 'exposure', 'iso'):
             if key in payload:
                 _current_profile[key] = payload[key]
@@ -1432,13 +1592,15 @@ def on_message(client, userdata, msg):
 
     elif topic == 'query/status':
         camera = _profile.get('camera', 'unknown')
-        pub('status', {
-            'state': 'capturing' if _capturing else 'idle',
+        reply = dict(_last_status) if run_alive() else {'state': 'idle'}
+        reply.update({
             'camera': camera,
-            'mode': _last_known_mode,
+            'mode': reply.get('mode', _last_known_mode),
             'profile': dict(_current_profile),
             'last_preview': _last_preview_path,
+            'free_gb': None if free_gb() is None else round(free_gb(), 1),
         })
+        pub('status', reply)
 
     elif topic == 'query/last':
         preview = _last_preview_path
@@ -1509,17 +1671,12 @@ def on_message(client, userdata, msg):
         pub('event/profile', dict(_current_profile))
 
     elif topic == 'command/preview':
-        with _capture_lock:
-            if _capturing:
-                pub('event/error', {'message': 'Already capturing'})
-                return
-            _capturing = True
         preview_params = dict(load_profiles().get(PREVIEW_PROFILE, {}))
         preview_params.update(payload)
         preview_params['frames'] = 1        # always a single frame
         preview_params.pop('interval', None)   # and never a sequence
         preview_params.pop('duration', None)
-        threading.Thread(target=run_capture, args=(preview_params,), daemon=True).start()
+        start_run(preview_params)
 
     elif topic in ('query/exposures', 'query/isos'):
         path = '/speeds' if topic == 'query/exposures' else '/isos'
@@ -1578,9 +1735,7 @@ def on_message(client, userdata, msg):
             except FileNotFoundError:
                 user = {}
             user[name] = entry
-            os.makedirs(os.path.dirname(PROFILES_FILE), exist_ok=True)
-            with open(PROFILES_FILE, 'w') as _f:
-                json.dump(user, _f, indent=2)
+            write_json(PROFILES_FILE, user)
             log.info(f'Profile saved from active settings: {name} = {entry}')
             pub('event/info', {'message': '\u2705 Profile *' + name + '* saved: '
                                + describe_profile(entry, False)})
@@ -1604,19 +1759,16 @@ def on_message(client, userdata, msg):
         if not name:
             pub('event/error', {'message': 'timelapse_profile/save: name required'})
             return
-        profiles = load_profiles()
-        entry = {k: v for k, v in payload.items() if k != 'name'}
+        entry = clean_numbers({k: v for k, v in payload.items() if k != 'name'})
         # Save to user profiles file (built-ins not overwritten in file, just shadowed)
         try:
-            os.makedirs(os.path.dirname(PROFILES_FILE), exist_ok=True)
             try:
                 with open(PROFILES_FILE) as _f:
                     user_profiles = json.load(_f)
             except FileNotFoundError:
                 user_profiles = {}
             user_profiles[name] = entry
-            with open(PROFILES_FILE, 'w') as _f:
-                json.dump(user_profiles, _f, indent=2)
+            write_json(PROFILES_FILE, user_profiles)
             log.info(f'Profile saved: {name} = {entry}')
             pub('event/info', {'message': f'✅ Profile *{name}* saved: ' + ', '.join(f'{k}={v}' for k, v in entry.items())})
         except Exception as e:
@@ -1627,31 +1779,37 @@ def on_message(client, userdata, msg):
         if not name:
             pub('event/error', {'message': 'timelapse_profile/delete: name required'})
             return
-        if name in _BUILTIN_PROFILES:
-            pub('event/error', {'message': f"Cannot delete built-in profile '{name}' — only custom profiles can be deleted."})
-            return
+        builtin_msg = f"Cannot delete built-in profile '{name}' — only custom profiles can be deleted."
         try:
             with open(PROFILES_FILE) as _f:
                 user_profiles = json.load(_f)
             if name not in user_profiles:
-                pub('event/error', {'message': 'Profile not found: ' + name})
+                pub('event/error', {'message': builtin_msg if name in _BUILTIN_PROFILES
+                                    else 'Profile not found: ' + name})
                 return
+            # A saved profile with a built-in's name hides the built-in.
+            # Deleting the saved one brings the built-in back.
             del user_profiles[name]
-            with open(PROFILES_FILE, 'w') as _f:
-                json.dump(user_profiles, _f, indent=2)
+            write_json(PROFILES_FILE, user_profiles)
             log.info(f'Profile deleted: {name}')
-            pub('event/info', {'message': f'✅ Profile *{name}* deleted.'})
+            pub('event/info', {'message': f'✅ Profile *{name}* deleted.'
+                               + (' The built-in one is back.' if name in _BUILTIN_PROFILES else '')})
         except FileNotFoundError:
-            pub('event/error', {'message': f'No custom profiles file found.'})
+            pub('event/error', {'message': builtin_msg if name in _BUILTIN_PROFILES
+                                else 'No custom profiles file found.'})
         except Exception as e:
             pub('event/error', {'message': f'Profile delete failed: {e}'})
 
     elif topic == 'command/delete':
         import glob as _glob
-        shots_dir = '/shots'
+        shots_dir = SHOTS_DIR
         files_to_delete = payload.get('files')
         session = payload.get('session')
         delete_all = payload.get('all', False)
+
+        if run_alive() and (delete_all or session):
+            pub('event/error', {'message': 'A run is in progress. Abort it or wait before deleting.'})
+            return
 
         if delete_all:
             candidates = [
@@ -1664,7 +1822,8 @@ def on_message(client, userdata, msg):
                 if os.path.isfile(f) and _session_date_of(os.path.basename(f)) == session
             ]
         elif files_to_delete:
-            candidates = [os.path.join(shots_dir, f) for f in files_to_delete]
+            # Names only: "../config/profiles.json" must not reach outside /shots.
+            candidates = [os.path.join(shots_dir, os.path.basename(str(f))) for f in files_to_delete]
         else:
             pub('event/error', {'message': 'delete: specify files, session, or all'})
             return
@@ -1698,7 +1857,8 @@ def on_connect(client, userdata, connect_flags, reason_code, properties):
         client.subscribe(f'{MQTT_PREFIX}/command/#')
         client.subscribe(f'{MQTT_PREFIX}/query/#')
         camera = _profile.get('camera', 'unknown')
-        pub('status', {'state': 'idle', 'camera': camera})
+        # A reconnect in the middle of a run must not announce "idle".
+        pub('status', dict(_last_status) if run_alive() else {'state': 'idle', 'camera': camera})
     else:
         log.error(f'MQTT connect failed: {reason_code}')
 
