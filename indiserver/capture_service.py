@@ -29,6 +29,10 @@ POST /capture  {"exposure": float, "iso": int, "prefix": str, "output": str,
                snap=true takes the nearest shutter speed the camera has
                instead of refusing an in-between value (exposure ramps).
 POST /abort    closes the shutter of a bulb exposure in progress
+POST /time     {"epoch": seconds, "force": bool}  sets the Pi's clock if it is
+               not synchronised (the Pi has no clock of its own)
+POST /power    {"action": "shutdown"|"reboot"}  closes the camera session and
+               shuts the Pi down cleanly
 GET  /camera   what is known about the camera, without waiting on a capture
 GET  /battery  battery level (opens a session if none is open)
 GET  /speeds, /isos, /health
@@ -565,6 +569,74 @@ def _extract_preview(raw_path):
     return None
 
 
+# ── The Pi itself: clock and power ────────────────────────────────────────────
+# This container is privileged, so it is the one place that can do these.
+
+def _clock_synchronised():
+    """True if the kernel says the clock is disciplined (NTP has synced)."""
+    import ctypes
+    try:
+        buf = ctypes.create_string_buffer(512)      # struct timex, modes = 0: read only
+        return ctypes.CDLL('libc.so.6', use_errno=True).adjtimex(buf) != 5   # 5 = TIME_ERROR
+    except Exception as e:
+        log.warning(f'adjtimex: {e}')
+        return True     # if in doubt, leave the clock alone
+
+
+def _set_clock(epoch, force=False):
+    try:
+        epoch = float(epoch)
+    except (TypeError, ValueError):
+        return {'ok': False, 'error': 'epoch must be a number of seconds'}
+    if epoch < 1767225600:      # 2026-01-01: an obviously wrong phone
+        return {'ok': False, 'error': 'that time is before 2026'}
+    was = time.time()
+    fmt = lambda t: time.strftime('%Y-%m-%d %H:%M', time.localtime(t))
+    if _clock_synchronised() and not force:
+        return {'ok': True, 'changed': False, 'reason': 'already synchronised from the internet'}
+    if abs(epoch - was) < 30 and not force:
+        return {'ok': True, 'changed': False, 'reason': 'already within 30 s'}
+    try:
+        time.clock_settime(time.CLOCK_REALTIME, epoch)
+    except OSError as e:
+        return {'ok': False, 'error': f'not allowed to set the clock ({e})'}
+    log.warning(f'Clock set from {fmt(was)} to {fmt(epoch)}')
+    return {'ok': True, 'changed': True, 'was': fmt(was), 'now': fmt(epoch)}
+
+
+def _power(action):
+    """Close the camera session, then shut down or restart the host cleanly.
+
+    Runs systemctl in the host's namespaces, which needs `pid: host` on this
+    container. A clean shutdown is what saves the clock for the next boot and
+    keeps the SD card from being cut off mid-write.
+    """
+    if action not in ('shutdown', 'reboot'):
+        return {'ok': False, 'error': 'action must be shutdown or reboot'}
+    if not shutil.which('nsenter'):
+        return {'ok': False, 'error': 'nsenter is not in the image'}
+    try:
+        host_init = open('/proc/1/comm').read().strip()
+    except OSError:
+        host_init = '?'
+    if host_init != 'systemd':
+        return {'ok': False, 'error': ("this container cannot see the Pi's own processes "
+                                       "(docker-compose.yml needs pid: host for indiserver)")}
+    if not _lock.acquire(timeout=45):
+        return {'ok': False, 'error': 'an exposure is still running'}
+    try:
+        _session.close(f'{action} requested')
+    finally:
+        _lock.release()
+    verb = 'poweroff' if action == 'shutdown' else 'reboot'
+    log.warning(f'{action} requested: systemctl {verb}')
+    r = subprocess.run(['nsenter', '-t', '1', '-m', '-u', '-i', '-n', '-p', '--',
+                        'systemctl', verb], capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        return {'ok': False, 'error': (r.stderr or r.stdout).strip()[:200]}
+    return {'ok': True}
+
+
 # ── HTTP handler ──────────────────────────────────────────────────────────────
 
 def _camera_report():
@@ -633,6 +705,12 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == '/abort':
             _abort.set()
             self._respond(200, {'ok': True})
+            return
+        if self.path == '/time':
+            self._respond(200, _set_clock(data.get('epoch'), bool(data.get('force'))))
+            return
+        if self.path == '/power':
+            self._respond(200, _power(str(data.get('action', '')).lower()))
             return
         if self.path != '/capture':
             self._respond(404, {'ok': False, 'error': 'not found'})

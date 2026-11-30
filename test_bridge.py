@@ -109,6 +109,32 @@ check('and does not jam the rig', not b._capturing and not b.run_alive())
 reset(); send('command/capture', {'interval': 6}); wait_idle()
 check('half a timelapse is refused', len(calls) == 0 and said('event/error', 'interval given without'), events)
 
+reset(); frame_secs[0] = 0.05
+send('command/capture', {'profile': 'indoor', 'interval': 30, 'duration': 7200}); _sleep(0.2)
+check("a typed duration beats the profile's frames=1", said('event/info', '240 frames'), events[:2])
+send('command/abort'); wait_idle()
+reset(); send('command/capture', {'profile': 'timelapse-night-sky', 'frames': 2, 'interval': 0.01}); wait_idle()
+check("typed frames beat the profile's duration", len(calls) == 2, len(calls))
+
+print('--- messages, clock, power ---')
+reset(); send('command/capture', {'frames': 20, 'interval': 0.02, 'exposure': 1, 'iso': 400}); wait_idle()
+check('a 20-frame timelapse sends one progress line, not twenty', len(said('event/info', 'to go')) == 1, said('event/info'))
+service_calls = []
+b._service = lambda path, payload=None, timeout=10: (service_calls.append((path, payload)) or
+             {'ok': True, 'changed': True, 'was': '2026-08-20 09:00', 'now': '2026-11-30 21:00'})
+reset(); send('command/time', {'epoch': 1796000000}); _sleep(0.2)
+check("the phone's time is passed to the capture service", service_calls and service_calls[0] == ('/time', {'epoch': 1796000000, 'force': False}), service_calls)
+check('and a changed clock is announced', said('event/info', 'set to 2026-11-30 21:00'), events)
+reset(); service_calls.clear(); frame_secs[0] = 0.3
+send('command/capture', {'frames': 5, 'exposure': 1, 'iso': 400}); _sleep(0.05)
+send('command/power', {'action': 'shutdown'}); _sleep(0.1)
+check('shutdown is refused while a run is going', said('event/error', 'Abort it before a shutdown') and not service_calls, (events[-2:], service_calls))
+send('command/abort'); wait_idle()
+reset(); service_calls.clear(); send('command/power', {'action': 'reboot'}); _sleep(1.3)
+check('reboot when idle reaches the capture service', ('/power', {'action': 'reboot'}) in service_calls, service_calls)
+reset(); send('command/power', {'action': 'explode'})
+check('an unknown power action is refused', said('event/error', 'shutdown or reboot'))
+
 print('--- abort ---')
 reset(); frame_secs[0] = 0.4
 send('command/capture', {'frames': 50, 'interval': 0.01, 'exposure': 1, 'iso': 400}); _sleep(0.1)
@@ -158,6 +184,12 @@ check('prune keeps the run that just finished, even beside a stray file',
 check('prune removes the older night', sum('20261129' in f for f in left) == 0, left)
 check('prune leaves a file it cannot date alone', 'IMG_0001.ARW' in left, left)
 check('prune says what it deleted', said('event/info', 'deleted the night'), events)
+reset(); keep = b.SHOTS_KEEP; b.SHOTS_KEEP = 0
+for n in range(1, 31): frame('20261129', '210000', n)
+for n in range(1, 31): frame('20261130', '213000', n)
+b._prune_shots(shots, keep_session='20261201')
+check('with SHOTS_KEEP=0 nothing is ever deleted automatically', len([f for f in os.listdir(shots) if f.endswith('.ARW')]) == 60)
+b.SHOTS_KEEP = keep
 reset(); frame('20261130', '213000', 5)
 check('a frame is found by its raw file, not its sidecar', str(b.find_frame_by_id('213000_5')).endswith('.ARW'), b.find_frame_by_id('213000_5'))
 outside = os.path.join(config, 'keep.json'); open(outside, 'w').write('{}')

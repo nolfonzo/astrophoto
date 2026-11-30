@@ -52,8 +52,8 @@ if [ ! -f .env ]; then
   TZ_VAL="${TZ_INPUT:-Australia/Sydney}"
   sed -i "s|TZ=.*|TZ=${TZ_VAL}|" .env
 
-  read -rp "  Max raw files to keep on Pi [200]: " KEEP_INPUT
-  KEEP_VAL="${KEEP_INPUT:-200}"
+  read -rp "  Delete old nights automatically above this many raw files (0 = never) [0]: " KEEP_INPUT
+  KEEP_VAL="${KEEP_INPUT:-0}"
   sed -i "s|SHOTS_KEEP=.*|SHOTS_KEEP=${KEEP_VAL}|" .env
 
   ok ".env created."

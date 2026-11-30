@@ -5,6 +5,9 @@ services:
     restart: unless-stopped
     privileged: true          # needed for USB device access
     network_mode: host        # INDI clients connect on port 7624
+    pid: host                 # so /power can ask the Pi's own systemd to shut down
+    stop_grace_period: 60s    # a 30 s exposure must finish and the session close,
+                              # or the camera is left answering nothing
     volumes:
       - /dev/bus/usb:/dev/bus/usb
       - ./config:/config
@@ -37,7 +40,7 @@ services:
       - INDI_HOST=localhost
       - INDI_PORT=7624
       - CAMERA_DEVICE=GPhoto CCD
-      - SHOTS_KEEP=${SHOTS_KEEP:-200}
+      - SHOTS_KEEP=${SHOTS_KEEP:-0}
       - TZ=${TZ:-UTC}
     depends_on:
       - indiserver

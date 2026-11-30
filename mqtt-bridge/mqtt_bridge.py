@@ -297,6 +297,14 @@ def apply_profile(params):
         raise ValueError('Unknown profile: ' + name
                          + '. Available: ' + ', '.join(sorted(profiles)))
     merged = dict(profiles[name])
+    # A run ends by `frames` or by `duration`. Whichever one the request gives
+    # replaces the profile's, even if the profile used the other: with
+    # `profile=indoor interval=30 duration=7200`, indoor's frames=1 used to
+    # win and the two-hour timelapse was a single frame.
+    if 'duration' in params and 'frames' not in params:
+        merged.pop('frames', None)
+    if 'frames' in params and 'duration' not in params:
+        merged.pop('duration', None)
     merged.update({k: v for k, v in params.items() if k != 'profile'})
     merged['profile_name'] = name
     log.info(f'Profile {name} -> {merged}')
@@ -937,7 +945,12 @@ _last_hq_jpeg_path = None
 _last_known_mode = None
 
 
-SHOTS_KEEP = int(os.environ.get('SHOTS_KEEP', '200'))
+# Automatic deletion of old nights. 0 (the default) means never: frames leave
+# the Pi only when they are archived or deleted by command. Anything still on
+# the Pi has by definition not been archived, so a count that deletes "old"
+# nights deletes work that exists nowhere else - 200 was less than one sunset
+# run. A positive number restores the old rule for a rig that wants it.
+SHOTS_KEEP = int(os.environ.get('SHOTS_KEEP', '0') or 0)
 
 
 def _session_date_of(filename):
@@ -968,6 +981,8 @@ def _prune_shots(shots_dir=SHOTS_DIR, keep_session=None):
     """
     import glob as _glob
     from collections import defaultdict
+    if SHOTS_KEEP <= 0:
+        return
     raws = []
     for pat in ('*.ARW', '*.arw', '*.fits', '*.fit', '*.FITS'):
         raws.extend(_glob.glob(os.path.join(shots_dir, pat)))
@@ -1007,6 +1022,29 @@ def _prune_shots(shots_dir=SHOTS_DIR, keep_session=None):
         pub('event/info', {'message': (
             f'\U0001f5d1 More than {SHOTS_KEEP} frames on the Pi: deleted the night'
             f'{"s" if len(pruned) > 1 else ""} {", ".join(pruned)}. {remaining} frames remain.')})
+
+
+PROGRESS_EVERY_S = float(os.environ.get('PROGRESS_EVERY_S', '900'))
+
+
+def _fmt_span(seconds):
+    m = int(round(seconds / 60))
+    if m < 1:
+        return 'under a minute'
+    return f'{m} min' if m < 90 else f'{m // 60} h {m % 60:02d} min'
+
+
+def _service(path, payload=None, timeout=10):
+    """One call to the capture service. Returns its reply, or an error dict."""
+    import urllib.request as _urllib
+    url = f'http://{INDI_HOST}:{CAPTURE_SERVICE_PORT}{path}'
+    try:
+        data = None if payload is None else json.dumps(payload).encode()
+        req = _urllib.Request(url, data=data, headers={'Content-Type': 'application/json'})
+        with _urllib.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        return {'ok': False, 'error': f'The capture service did not answer ({e}).'}
 
 
 def free_gb(path=SHOTS_DIR):
@@ -1289,6 +1327,7 @@ def _run_capture(params):
 
     failed_in_a_row = frames_failed = frames_ok = 0
     battery_warned = False
+    last_progress = None     # monotonic time of the last progress line
     frame_id = None
     frame_exposure, frame_iso = exposure, iso
     try:
@@ -1453,7 +1492,16 @@ def _run_capture(params):
                     elapsed = time.monotonic() - frame_t0
                     gap = max(0.0, interval - elapsed)
                     if gap > 0:
-                        pub('event/info', {'message': f'Frame {i}/{frames} done \u00b7 next in {gap:.0f}s'})
+                        # Progress goes out on `status` for every frame (the
+                        # console and /astro status read it). As a message it
+                        # is sent for the first frame and then every
+                        # PROGRESS_EVERY_S, not 675 times for one sunset.
+                        now = time.monotonic()
+                        if last_progress is None or now - last_progress >= PROGRESS_EVERY_S:
+                            last_progress = now
+                            left = (frames - i) * max(interval, now - frame_t0)
+                            pub('event/info', {'message': (
+                                f'Frame {i}/{frames} done \u00b7 about {_fmt_span(left)} to go')})
                         pub('status', {'state': 'waiting', 'camera': camera, 'mode': mode,
                                        'frame': i, 'total': frames, 'interval': interval})
                         if not abortable_sleep(gap):
@@ -1707,6 +1755,39 @@ def handle_message(topic, payload):
             else:
                 pub('event/error', {'message': f"Battery query failed: {reply.get('error')}"})
         threading.Thread(target=_battery_query, daemon=True).start()
+
+    elif topic == 'command/time':
+        # The web console sends the phone's clock when it connects. The Pi has
+        # no clock of its own; with no internet it wakes at the moment it was
+        # last shut down. The capture service (the privileged container) sets
+        # it, and only if the Pi is not already synchronised.
+        def _set_time(epoch=payload.get('epoch'), force=bool(payload.get('force'))):
+            reply = _service('/time', {'epoch': epoch, 'force': force})
+            if reply.get('changed'):
+                pub('event/info', {'message': (
+                    f"\U0001f552 The Pi's clock was {reply.get('was')}; "
+                    f"set to {reply.get('now')} from your phone.")})
+            elif not reply.get('ok'):
+                pub('event/error', {'message': f"Could not set the clock: {reply.get('error')}"})
+        threading.Thread(target=_set_time, daemon=True).start()
+
+    elif topic == 'command/power':
+        action = str(payload.get('action', '')).lower()
+        if action not in ('shutdown', 'reboot'):
+            pub('event/error', {'message': 'power: action must be shutdown or reboot'})
+            return
+        if run_alive():
+            pub('event/error', {'message': f'A run is in progress. Abort it before a {action}.'})
+            return
+        def _power(action=action):
+            pub('event/info', {'message': (
+                '\U0001f50c Shutting the Pi down. Wait for its green light to stop flashing '
+                'before removing power.' if action == 'shutdown' else '\U0001f504 Restarting the Pi. Back in about a minute.')})
+            time.sleep(1)       # let that message leave before the broker goes
+            reply = _service('/power', {'action': action}, timeout=60)
+            if not reply.get('ok'):
+                pub('event/error', {'message': f"Could not {action}: {reply.get('error')}"})
+        threading.Thread(target=_power, daemon=True).start()
 
     elif topic == 'query/profiles':
         profiles = load_profiles()

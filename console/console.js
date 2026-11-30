@@ -21,15 +21,34 @@
   $("site").textContent = host;
 
   /* ── state ─────────────────────────────────────────────────────────────── */
-  var PARAMS = {};        // profile name -> {exposure, iso, frames, interval, duration}
+  var PARAMS = {};        // profile name -> its parameters, exactly as the bridge holds them
   var BUILTIN = [];
-  var CURRENT = { name: null, p: {} };   // what a capture will actually use
+  /* What a capture will actually use: a stored profile by name, plus the
+     fields edited here. The profile travels by NAME, so everything the form
+     has no field for (the ramp above all) reaches the bridge intact. */
+  var CURRENT = { name: null, p: {} };
   var CAM = null;
   var CAPTURING = false;
 
   var FIELD_IDS = ["exp", "iso", "frm", "ivl", "dur"];
   /* form field -> the key the bridge uses */
   var KEY = { exp: "exposure", iso: "iso", frm: "frames", ivl: "interval", dur: "duration" };
+  var FORM_KEYS = ["exposure", "iso", "frames", "interval", "duration"];
+  var RAMP_KEYS = ["iso_start", "iso_end", "exposure_start", "exposure_end", "ramp_duration"];
+
+  /* "1/500" -> 0.002, "20" -> 20, "" -> null. The bridge works in seconds. */
+  function num(v) {
+    if (v === undefined || v === null) return null;
+    var t = String(v).trim();
+    if (t === "") return null;
+    if (t.indexOf("/") > 0) {
+      var a = t.split("/");
+      return Number(a[1]) ? Number(a[0]) / Number(a[1]) : NaN;
+    }
+    return Number(t);
+  }
+  function near(a, b) { return a === b || (a != null && b != null && Math.abs(a - b) <= 0.02 * Math.abs(b)); }
+  function trim2(x) { return String(Math.round(x * 100) / 100); }
 
   function el(id) { return $(id); }
   function fields() { return FIELD_IDS.map(function (f) { return [f, $(f)]; }); }
@@ -57,6 +76,9 @@
     $("conn").classList.add("ok");
     client.subscribe(PREFIX + "/status");
     client.subscribe(PREFIX + "/event/#");
+    /* The Pi has no clock of its own. Give it this device's; it takes it
+       only if it has not already synchronised from the internet. */
+    pub("command/time", { epoch: Date.now() / 1000 });
     pub("query/profiles");
     pub("query/status");
     pub("query/camera");
@@ -83,7 +105,8 @@
     try { d = JSON.parse(buf.toString()); } catch (e) { return; }
 
     if (sub === "status") {
-      CAPTURING = d.state === "capturing";
+      /* "waiting" is the gap between two frames of a run: still busy. */
+      CAPTURING = d.state === "capturing" || d.state === "waiting";
       setState(d);
     } else if (sub === "event/profiles") {
       PARAMS = d.params || {};
@@ -99,44 +122,48 @@
       fillSelect($("iso"), d.isos || []);
     } else if (sub === "event/frame") {
       CAPTURING = true;
-      $("state").textContent = "Capturing " + d.frame + " / " + d.total;
-      $("state").classList.add("on");
-      $("abort").disabled = false;
+      setState({ state: "capturing", frame: d.frame, total: d.total });
     } else if (sub === "event/complete") {
       CAPTURING = false;
-      $("state").textContent = "Idle";
-      $("state").classList.remove("on");
-      $("abort").disabled = true;
-      toast(d.frames + " frame" + (d.frames === 1 ? "" : "s") + " complete");
+      setState({});
+      toast(d.frames + " frame" + (d.frames === 1 ? "" : "s") + " complete" +
+            (d.frames_failed ? " (" + d.frames_failed + " failed)" : ""));
       loadSessions();
     } else if (sub === "event/aborted") {
       CAPTURING = false;
-      $("state").textContent = "Idle";
-      $("state").classList.remove("on");
-      $("abort").disabled = true;
+      setState({});
       toast("Aborted at frame " + d.frame);
       loadSessions();
     } else if (sub === "event/preview") {
       showShot(d.path);
+    } else if (sub === "event/battery") {
+      $("c-batt").textContent = d.level;
     } else if (sub === "event/error") {
       var e = $("err");
       e.hidden = false; e.className = "msg bad";
       e.textContent = d.message;
-      CAPTURING = false;
-      $("abort").disabled = true;
-      $("state").textContent = "Idle";
-      $("state").classList.remove("on");
+      /* An error is not always the end of a run ("Already capturing" is not).
+         Ask the bridge what is true instead of assuming idle. */
+      pub("query/status");
     } else if (sub === "event/info") {
       toast(d.message);
     }
   });
 
   function setState(d) {
-    $("state").textContent = CAPTURING ? "Capturing" : "Idle";
+    var text = "Idle";
+    if (CAPTURING) {
+      var where = d && d.frame && d.total ? " " + d.frame + " / " + d.total : "";
+      text = (d && d.state === "waiting" ? "Waiting · frame" + where + " done" : "Capturing" + where);
+    }
+    $("state").textContent = text;
     $("state").classList.toggle("on", CAPTURING);
-    $("abort").disabled = !CAPTURING;
+    /* Abort is never disabled: if this page has the state wrong, the one
+       button that must work is this one. Sent while idle it does nothing. */
+    $("abort").disabled = false;
     $("fire").disabled = CAPTURING;
     if (d && d.camera) $("c-body").textContent = d.camera;
+    if (d && d.free_gb != null) $("c-free").textContent = d.free_gb + " GB";
   }
 
   function showCamera(d) {
@@ -204,6 +231,9 @@
     if (!values.length) return;
     var keep = sel.value;
     sel.innerHTML = "";
+    var none = document.createElement("option");
+    none.value = ""; none.textContent = "—";     /* a ramped profile sets none */
+    sel.appendChild(none);
     values.forEach(function (v) {
       var o = document.createElement("option");
       o.value = String(v); o.textContent = String(v);
@@ -215,58 +245,127 @@
   /* Fallback ladders if the bridge does not answer the queries. Kept coarse on
      purpose - the authoritative list comes from the camera. */
   function fillLadders() {
-    if (!$("exp").options.length) {
+    if ($("exp").options.length < 2) {
       fillSelect($("exp"), ["1/4000","1/1000","1/500","1/250","1/125","1/60",
                             "0.01","0.5","1","2","4","8","15","20","30","60","120","300"]);
     }
-    if (!$("iso").options.length) {
+    if ($("iso").options.length < 2) {
       fillSelect($("iso"), [100,200,400,800,1600,3200,6400,12800,32000]);
     }
   }
 
+  /* What the form shows for a stored value. Duration is stored in seconds
+     and shown in minutes; everything else is shown as stored. */
   function profileValue(p, f) {
     var v = p[KEY[f]];
-    return v === undefined || v === null ? "" : String(v);
+    if (v === undefined || v === null || v === "") return "";
+    if (f === "dur") return trim2(Number(v) / 60);
+    return String(v);
   }
 
   function fill() {
     var p = PARAMS[$("profile").value] || {};
     fields().forEach(function (pair) {
-      var want = profileValue(p, pair[0]);
-      /* an exposure like 20 must match an option; add it if the ladder lacks it */
-      if (pair[1].tagName === "SELECT" && want &&
-          !Array.prototype.some.call(pair[1].options, function (o) { return o.value === want; })) {
-        var o = document.createElement("option");
-        o.value = want; o.textContent = want;
-        pair[1].insertBefore(o, pair[1].firstChild);
+      var f = pair[0], input = pair[1], want = profileValue(p, f);
+      if (input.tagName === "SELECT" && want) {
+        /* The ladder says "1/500", the profile says 0.002: match by value. */
+        var hit = null, n = num(want);
+        Array.prototype.forEach.call(input.options, function (o) {
+          if (!hit && o.value !== "" && near(num(o.value), n)) hit = o.value;
+        });
+        if (!hit) {
+          var o = document.createElement("option");
+          o.value = want; o.textContent = f === "exp" ? fmtExp(want) : want;
+          input.appendChild(o);
+          hit = want;
+        }
+        want = hit;
       }
-      pair[1].value = want;
-      $("l-" + pair[0]).classList.remove("edited");
+      input.value = want;
+      $("l-" + f).classList.remove("edited");
     });
     $("savename").value = $("profile").value;
     $("savebar").hidden = true;
+    showRamp(p);
   }
 
+  function hasRamp(p) {
+    return (p.iso_start && p.iso_end) || (p.exposure_start && p.exposure_end);
+  }
+
+  function showRamp(p) {
+    var r = $("ramp"), bits = [];
+    if (p.iso_start && p.iso_end) bits.push("ISO " + p.iso_start + " → " + p.iso_end);
+    if (p.exposure_start && p.exposure_end) bits.push(fmtExp(p.exposure_start) + " s → " + fmtExp(p.exposure_end) + " s");
+    r.hidden = !bits.length;
+    if (bits.length) {
+      r.textContent = "Ramp: " + bits.join(", ") +
+        (p.ramp_duration ? " over " + human(Number(p.ramp_duration) / 60) + ", then hold." : " across the whole run.") +
+        " The ramp sets exposure and ISO; it is kept when you load, shoot or save this profile.";
+    }
+  }
+
+  /* The form, in the bridge's own units: seconds and plain numbers. */
   function formValues() {
     var o = {};
     fields().forEach(function (pair) {
-      var v = pair[1].value.trim();
-      if (v !== "") o[KEY[pair[0]]] = isNaN(v) ? v : Number(v);
+      var n = num(pair[1].value);
+      if (n === null) return;
+      o[KEY[pair[0]]] = pair[0] === "dur" ? n * 60 : n;
     });
     return o;
   }
 
   function sameParams(a, b) {
-    var keys = ["exposure", "iso", "frames", "interval", "duration"];
-    return keys.every(function (k) {
-      return String(a[k] === undefined ? "" : a[k]) === String(b[k] === undefined ? "" : b[k]);
+    return FORM_KEYS.every(function (k) {
+      var x = num(a[k]), y = num(b[k]);
+      return (x === null && y === null) || near(x, y);
     });
   }
 
+  /* The whole parameter set a save or a capture stands for: the stored
+     profile (ramp and all) with the form laid over it. A field emptied in
+     the form removes that key. */
+  function effective(name) {
+    var stored = PARAMS[name] || {}, out = copy(stored), f = formValues();
+    /* A run ends by frames or by duration. If you changed one and left the
+       other as the profile had it, the one you changed is the one you mean:
+       a single-shot profile's "1 frame" must not cut a typed two-hour
+       duration down to one frame. The bridge applies the same rule. */
+    var changed = function (k) {
+      var x = num(f[k]), y = num(stored[k]);
+      return !((x === null && y === null) || near(x, y));
+    };
+    if (changed("duration") && !changed("frames")) delete f.frames;
+    else if (changed("frames") && !changed("duration")) delete f.duration;
+    FORM_KEYS.forEach(function (k) {
+      if (f[k] === undefined) delete out[k];
+      else if (!changed(k)) out[k] = stored[k];   /* "1/60" on the ladder is the profile's 0.0167 */
+      else out[k] = f[k];
+    });
+    return out;
+  }
+
+  /* What to send for a capture: the profile by name plus only what differs.
+     If a field of the stored profile was emptied, the name cannot express
+     that, so the full set is sent instead (ramp keys included). */
+  function capturePayload(cur) {
+    var stored = PARAMS[cur.name];
+    if (!stored) return copy(cur.p);
+    var emptied = FORM_KEYS.some(function (k) { return stored[k] != null && cur.p[k] === undefined; });
+    if (emptied) return copy(cur.p);
+    var out = { profile: cur.name };
+    FORM_KEYS.forEach(function (k) {
+      if (cur.p[k] !== undefined && !near(num(cur.p[k]), num(stored[k]))) out[k] = cur.p[k];
+    });
+    return out;
+  }
+
   function edits() {
-    var p = PARAMS[$("profile").value] || {}, any = false;
+    var p = PARAMS[$("profile").value] || {}, f = formValues(), any = false;
     fields().forEach(function (pair) {
-      var diff = pair[1].value.trim() !== profileValue(p, pair[0]);
+      var k = KEY[pair[0]], x = num(f[k]), y = num(p[k]);
+      var diff = !((x === null && y === null) || near(x, y));
       $("l-" + pair[0]).classList.toggle("edited", diff);
       if (diff) any = true;
     });
@@ -276,36 +375,41 @@
   }
 
   function human(m) {
-    m = Number(m);
-    return m < 60 ? m + " min" : (Math.floor(m / 60) + "h" + (m % 60 ? " " + (m % 60) + "m" : ""));
+    m = Math.round(Number(m) * 10) / 10;
+    if (m < 60) return m + " min";
+    var h = Math.floor(m / 60), r = Math.round(m % 60);
+    return h + "h" + (r ? " " + r + "m" : "");
   }
 
   /* interval + a bound = a sequence. The only rule, and the same one the
-     bridge enforces - shown here before you commit rather than as an error. */
+     bridge enforces - shown here before you commit rather than as an error.
+     p is in the bridge's units: duration in SECONDS. */
   function describe(p) {
-    var iv = parseFloat(p.interval) || 0,
-        du = parseFloat(p.duration) || 0,
+    var iv = num(p.interval) || 0,
+        du = num(p.duration) || 0,
         fr = parseInt(p.frames, 10) || 0;
     if (iv > 0 && !du && !fr) return { bad: "An interval needs frames or a duration, or it would run forever." };
     if (du > 0 && !iv) return { bad: "A duration needs an interval — how long between frames?" };
     if (iv > 0) {
-      var n = fr || Math.floor(du * 60 / iv), mins = du || Math.round(n * iv / 60);
+      var n = fr || Math.ceil(du / iv), mins = n * iv / 60;
       return { what: n + " frames over " + human(mins), tl: true,
-               text: "A frame every " + iv + "s for " + human(mins) + " — " + n + " frames." };
+               text: "A frame every " + iv + "s for " + human(mins) + " — " + n + " frames." +
+                     (hasRamp(p) ? " Ramped." : "") };
     }
     var f = fr || 1;
     return { what: f + " frame" + (f === 1 ? "" : "s"),
              text: (f === 1 ? "One" : f) + " frame" + (f === 1 ? "" : "s") +
-                   " at " + (p.exposure || "?") + "s, ISO " + (p.iso || "?") + "." };
+                   " at " + (p.exposure != null ? fmtExp(p.exposure) : "?") + "s, ISO " + (p.iso || "?") + "." };
   }
 
   function refreshForm() {
-    var dirty = edits(), d = describe(formValues()), m = $("msg");
+    var name = $("profile").value;
+    var dirty = edits(), d = describe(effective(name)), m = $("msg");
     m.className = "msg";
     if (d.bad) { m.className = "msg warn"; m.textContent = d.bad; $("load").disabled = true; }
     else { m.textContent = d.text; $("load").disabled = false; }
 
-    var loaded = $("profile").value === CURRENT.name && sameParams(formValues(), CURRENT.p);
+    var loaded = name === CURRENT.name && sameParams(effective(name), CURRENT.p);
     var lm = $("loadmsg");
     lm.hidden = loaded || !!d.bad;
     if (!lm.hidden) lm.textContent = "Not the current profile — press Load to shoot with this.";
@@ -321,10 +425,15 @@
   function refreshCurrent() {
     var d = describe(CURRENT.p);
     var modified = CURRENT.name && PARAMS[CURRENT.name] && !sameParams(CURRENT.p, PARAMS[CURRENT.name]);
+    var ramp = hasRamp(CURRENT.p);
     $("s-prof").textContent = (CURRENT.name || "—") + (modified ? " (modified)" : "");
     $("s-what").textContent = d.what || "—";
-    $("s-exp").textContent = CURRENT.p.exposure != null ? CURRENT.p.exposure + "s" : "—";
-    $("s-iso").textContent = CURRENT.p.iso != null ? CURRENT.p.iso : "—";
+    $("s-exp").textContent = ramp && CURRENT.p.exposure_start
+      ? fmtExp(CURRENT.p.exposure_start) + "s → " + fmtExp(CURRENT.p.exposure_end) + "s"
+      : (CURRENT.p.exposure != null ? fmtExp(CURRENT.p.exposure) + "s" : "—");
+    $("s-iso").textContent = ramp && CURRENT.p.iso_start
+      ? CURRENT.p.iso_start + " → " + CURRENT.p.iso_end
+      : (CURRENT.p.iso != null ? CURRENT.p.iso : "—");
     $("fire").textContent = d.tl ? "Start timelapse" : "Capture";
     $("fire").disabled = !!d.bad || CAPTURING;
   }
@@ -341,11 +450,14 @@
   $("save").addEventListener("click", function () {
     var n = ($("savename").value || "").trim().toLowerCase().replace(/\s+/g, "-");
     if (!n) { $("savename").focus(); return; }
-    var p = formValues(), isNew = !PARAMS[n];
+    /* Everything the profile on screen stands for, ramp included. Always
+       profile/add: profile/save ignores what it is sent and stores the
+       bridge's active settings under the name instead. */
+    var p = effective($("profile").value), isNew = !PARAMS[n];
     /* the prefix is only a label; the parameters decide what it does */
     if (isNew && isSeq(p) && n.indexOf("timelapse-") !== 0) n = "timelapse-" + n;
     var payload = copy(p); payload.name = n;
-    pub(isNew ? "command/profile/add" : "command/profile/save", payload);
+    pub("command/profile/add", payload);
     PARAMS[n] = p;
     toast((isNew ? "Created " : "Saved to ") + n);
     fillProfileList();
@@ -355,7 +467,7 @@
   });
 
   $("load").addEventListener("click", function () {
-    var name = $("profile").value, p = formValues();
+    var name = $("profile").value, p = effective(name);
     CURRENT = { name: name, p: p };
     /* If it matches the stored profile, tell the bridge too, so a bare
        /astro capture from Telegram uses the same thing. Edited values are
@@ -367,7 +479,7 @@
 
   $("fire").addEventListener("click", function () {
     $("err").hidden = true;
-    pub("command/capture", CURRENT.p);
+    pub("command/capture", capturePayload(CURRENT));
     toast("Capture requested");
   });
   $("preview").addEventListener("click", function () {
@@ -379,13 +491,28 @@
     pub("command/abort", {});
     toast("Abort sent");
   });
+  $("shutdown").addEventListener("click", function () {
+    if (window.confirm("Shut the Pi down? You will need to cut and restore its power to start it again.")) {
+      pub("command/power", { action: "shutdown" });
+    }
+  });
+  $("reboot").addEventListener("click", function () {
+    if (window.confirm("Restart the Pi? It takes about a minute.")) pub("command/power", { action: "reboot" });
+  });
+  $("batt").addEventListener("click", function () {
+    $("c-batt").textContent = "asking… (up to 20 s)";
+    pub("query/battery");
+  });
 
   /* ── sessions ──────────────────────────────────────────────────────────────
      Read from nginx's JSON autoindex of /shots, so the console does not need a
-     bridge round-trip to know what is on this Pi. Frames are grouped by the
-     HHMMSS in their filename, which is the same id the bridge reports. */
-  var ARCHIVED = {};   // id -> true, remembered locally this session
+     bridge round-trip to know what is on this Pi. Frames are grouped by run:
+     the YYYYMMDD_HHMMSS in their filename, the id /astro render takes.
 
+     Archiving is not offered here. It is done by Node-RED on the site server
+     from a Telegram command, and nothing on this Pi can start it; the old
+     Archive button published a query that did nothing and then called the
+     run archived. The table shows the night to give that command instead. */
   function loadSessions() {
     fetch("/list/?t=" + Date.now())
       .then(function (r) { return r.ok ? r.json() : []; })
@@ -393,28 +520,36 @@
       .catch(function () { render([]); });
   }
 
+  /* Nights run noon to noon and are named for the morning they end, as the
+     bridge does it. */
+  function nightOf(date, hhmmss) {
+    var d = new Date(Date.UTC(+date.slice(0, 4), +date.slice(4, 6) - 1, +date.slice(6, 8)));
+    if (hhmmss >= "120000") d.setUTCDate(d.getUTCDate() + 1);
+    return d.toISOString().slice(0, 10).replace(/-/g, "");
+  }
+
   function group(list) {
     var by = {};
     list.forEach(function (f) {
       if (!f.name || f.type !== "file") return;
       if (!/\.(arw|fits?|fit)$/i.test(f.name)) return;
-      var m = f.name.match(/_(\d{8})_(\d{6})_/);
+      var m = f.name.match(/^(.*_(\d{8})_(\d{6}))_(\d{4})_/);
       if (!m) return;
-      var id = m[2];
-      if (!by[id]) by[id] = { id: id, date: m[1], frames: 0, mtime: f.mtime };
+      var id = m[2] + "_" + m[3];
+      if (!by[id]) by[id] = { id: id, stem: m[1], night: nightOf(m[2], m[3]), frames: 0, last: 0 };
       by[id].frames++;
+      by[id].last = Math.max(by[id].last, +m[4]);
     });
     return Object.keys(by).sort().reverse().map(function (k) { return by[k]; });
   }
 
-  function actionBtn(label, fn) {
-    var b = document.createElement("button");
-    b.textContent = label;
-    b.addEventListener("click", fn);
-    return b;
+  function link(label, href) {
+    var a = document.createElement("a");
+    a.textContent = label; a.href = href; a.target = "_blank"; a.rel = "noopener";
+    return a;
   }
 
-  function statusText(s) { return ARCHIVED[s.id] ? "archived" : "on the Pi"; }
+  function pad4(n) { return ("000" + n).slice(-4); }
 
   function render(sessions) {
     var pb = $("photo-rows"), tb = $("tl-rows");
@@ -425,10 +560,9 @@
     if (!photos.length) pb.innerHTML = '<tr><td colspan="3" class="empty">No photos on this Pi.</td></tr>';
     photos.forEach(function (s) {
       var tr = document.createElement("tr");
-      tr.innerHTML = '<td class="id">' + s.id + '</td><td class="status">' + statusText(s) + "</td>";
+      tr.innerHTML = '<td class="id">' + s.id + '</td><td class="status">' + s.night + "</td>";
       var td = document.createElement("td"); td.className = "act";
-      td.appendChild(actionBtn("Preview", function () { pub("query/archive", { id: s.id + "_1" }); openPreview(s); }));
-      if (!ARCHIVED[s.id]) td.appendChild(actionBtn("Archive", function () { archive(s); }));
+      td.appendChild(link("Preview", "/" + s.stem + "_" + pad4(s.last) + "_1_preview.jpg"));
       tr.appendChild(td); pb.appendChild(tr);
     });
 
@@ -436,26 +570,11 @@
     lapses.forEach(function (s) {
       var tr = document.createElement("tr");
       tr.innerHTML = '<td class="id">' + s.id + '</td><td>' + s.frames +
-                     '</td><td class="status">' + statusText(s) + "</td>";
+                     '</td><td class="status">' + s.night + "</td>";
       var td = document.createElement("td"); td.className = "act";
-      td.appendChild(actionBtn("View", function () { window.open("/", "_blank", "noopener"); }));
-      if (!ARCHIVED[s.id]) td.appendChild(actionBtn("Archive", function () { archive(s); }));
+      td.appendChild(link("Last frame", "/" + s.stem + "_" + pad4(s.last) + "_1_preview.jpg"));
       tr.appendChild(td); tb.appendChild(tr);
     });
-  }
-
-  function openPreview(s) {
-    window.open("/", "_blank", "noopener");
-  }
-
-  /* Archive is an LXD operation. Publishing query/archive makes the bridge
-     emit event/archive, which Node-RED is already listening for. */
-  function archive(s) {
-    pub("query/archive", { session: s.date });
-    ARCHIVED[s.id] = true;
-    toast("Archive requested for " + s.id);
-    render(group([]));   /* refreshed below from the real listing */
-    loadSessions();
   }
 
   fillLadders();

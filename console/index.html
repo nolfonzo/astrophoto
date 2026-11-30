@@ -136,7 +136,7 @@ td.act button{min-height:30px;padding:.2rem .7rem;font-size:.8rem;margin-left:.4
         <button id="preview">Preview</button>
         <button class="primary" id="fire">Capture</button>
       </div>
-      <button id="abort" class="wide" disabled>Abort</button>
+      <button id="abort" class="wide">Abort</button>
       <p class="msg" id="err" hidden></p>
     </div>
   </section>
@@ -162,7 +162,8 @@ td.act button{min-height:30px;padding:.2rem .7rem;font-size:.8rem;margin-left:.4
         <label class="f" id="l-frm"><span>Frames</span><input id="frm" inputmode="numeric"></label>
         <label class="f" id="l-ivl"><span>Interval (s)</span><input id="ivl" inputmode="numeric" placeholder="—"></label>
       </div>
-      <label class="f" id="l-dur"><span>Duration (min)</span><input id="dur" inputmode="numeric" placeholder="—"></label>
+      <label class="f" id="l-dur"><span>Duration (min)</span><input id="dur" inputmode="decimal" placeholder="—"></label>
+      <p class="msg" id="ramp" hidden></p>
       <p class="msg" id="msg"></p>
       <div id="savebar" hidden>
         <label class="f"><span>Save as</span><input id="savename" autocomplete="off" spellcheck="false"></label>
@@ -180,7 +181,7 @@ td.act button{min-height:30px;padding:.2rem .7rem;font-size:.8rem;margin-left:.4
     <h2>Photos</h2>
     <div class="body">
       <div class="tw"><table>
-        <thead><tr><th>ID</th><th>Status</th><th></th></tr></thead>
+        <thead><tr><th>Run ID</th><th>Night</th><th></th></tr></thead>
         <tbody id="photo-rows"></tbody>
       </table></div>
     </div>
@@ -190,9 +191,13 @@ td.act button{min-height:30px;padding:.2rem .7rem;font-size:.8rem;margin-left:.4
     <h2>Timelapses</h2>
     <div class="body">
       <div class="tw"><table>
-        <thead><tr><th>ID</th><th>Frames</th><th>Status</th><th></th></tr></thead>
+        <thead><tr><th>Run ID</th><th>Frames</th><th>Night</th><th></th></tr></thead>
         <tbody id="tl-rows"></tbody>
       </table></div>
+      <p class="msg">Frames stay on this Pi until archived from Telegram:
+      <code>/astro archive session &lt;night&gt;</code>, then
+      <code>/astro render &lt;run id&gt;</code> for the video.
+      <a href="/" target="_blank" rel="noopener">Browse all files</a></p>
     </div>
   </section>
 
@@ -204,7 +209,21 @@ td.act button{min-height:30px;padding:.2rem .7rem;font-size:.8rem;margin-left:.4
         <dt>Exposure</dt><dd id="c-exp">—</dd>
         <dt>ISO</dt><dd id="c-iso">—</dd>
         <dt>Bulb</dt><dd>automatic above 30s</dd>
+        <dt>Card free</dt><dd id="c-free">—</dd>
+        <dt>Battery</dt><dd id="c-batt">—</dd>
       </dl>
+      <button id="batt" class="wide">Check battery</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>The Pi</h2>
+    <div class="body">
+      <p class="msg">Shut down before removing power, so the card and the clock are saved.</p>
+      <div class="actions">
+        <button id="reboot">Restart</button>
+        <button id="shutdown">Shut down</button>
+      </div>
     </div>
   </section>
 
