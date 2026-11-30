@@ -4,7 +4,7 @@ services:
     container_name: indiserver
     restart: unless-stopped
     privileged: true          # needed for USB device access
-    network_mode: host        # INDI clients connect on port 7624
+    network_mode: host        # the capture service listens on 7625
     pid: host                 # so /power can ask the Pi's own systemd to shut down
     stop_grace_period: 60s    # a 30 s exposure must finish and the session close,
                               # or the camera is left answering nothing
@@ -16,7 +16,9 @@ services:
       - TZ=${TZ:-UTC}
 
   mosquitto:
-    image: eclipse-mosquitto:latest
+    # mosquitto 2.1.2, pinned by digest (":latest" is whatever was newest on
+    # the day a rig happened to pull it)
+    image: eclipse-mosquitto:2.1.2@sha256:9cfdd46ad59f3e3e5f592f6baf57ab23e1ad00605509d0f5c1e9b179c5314d87
     container_name: astrophoto-mosquitto
     restart: unless-stopped
     network_mode: host        # clients connect on port 1883

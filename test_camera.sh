@@ -12,7 +12,11 @@
 #
 # test_mqtt.sh is the other half: commands and profiles, no camera needed.
 
+# To test a build before it replaces the running one, start it as a second
+# container on another port with shots/ mounted, and point these at it:
+#   CAPTURE_SERVICE_PORT=7626 CAPTURE_CONTAINER=capture-test bash test_camera.sh
 PORT=${CAPTURE_SERVICE_PORT:-7625}
+CONTAINER=${CAPTURE_CONTAINER:-indiserver}
 URL=http://localhost:$PORT
 OUT=/shots/_camera_test
 HOST_OUT="$(cd "$(dirname "$0")" && pwd)/shots/_camera_test"
@@ -32,7 +36,7 @@ shoot() {
   SECS=$(echo "$(date +%s.%N) $t0" | awk '{printf "%.1f", $1-$2}')
 }
 field()  { echo "$REPLY_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin).get('$1'))" 2>/dev/null; }
-exif()   { docker exec indiserver exiftool -s3 "-$2" "$1" 2>/dev/null; }
+exif()   { docker exec "$CONTAINER" exiftool -s3 "-$2" "$1" 2>/dev/null; }
 faster() { awk -v a="$1" -v b="$2" 'BEGIN{exit !(a<=b)}'; }
 
 # Prints nothing if the kernel log cannot be read, so the check is skipped
@@ -44,7 +48,8 @@ usb_events() {
 }
 USB0=$(usb_events)
 
-echo "=== camera test against $URL ==="
+echo "=== camera test against $URL (container $CONTAINER) ==="
+docker exec "$CONTAINER" python3 -c "import gphoto2 as gp; print('    python-gphoto2', gp.__version__, ' libgphoto2', gp.gp_library_version(gp.GP_VERSION_SHORT)[0])" 2>/dev/null
 
 cam=$(curl -s -m 10 "$URL/camera")
 if echo "$cam" | grep -q '"present": true'; then ok "camera is on USB"
@@ -76,6 +81,16 @@ shoot 0.002 100
 f=$(field file)
 [ "$(field ok)" = True ] && [ "$(exif "$f" ExposureTime)" = 1/500 ] && ok "back to 1/500 at ISO 100 (${SECS}s)" || bad "back to 1/500" "file says $(exif "$f" ExposureTime): $REPLY_JSON"
 
+echo "--- focus check: image quality for one frame only ---"
+N=$((N+1))
+REPLY_JSON=$(curl -s -m 120 -X POST -d "{\"exposure\": 0.0167, \"iso\": 1600, \"prefix\": \"t_$(printf %04d $N)\", \"output\": \"$OUT\", \"quality\": \"RAW+JPEG (Fine)\"}" "$URL/capture")
+f=$(field file)
+case "$f" in *.JPG|*.jpg) [ "$(exif "$f" ImageWidth)" -ge 5000 ] 2>/dev/null && ok "a full-size JPEG comes with the raw ($(exif "$f" ImageSize))" || bad "a full-size JPEG comes with the raw" "$(exif "$f" ImageSize) $REPLY_JSON" ;;
+  *) bad "a full-size JPEG comes with the raw" "$REPLY_JSON" ;; esac
+shoot 0.0167 1600
+f=$(field file)
+case "$f" in *.ARW|*.arw) ok "the next frame is raw only again" ;; *) bad "the next frame is raw only again" "$REPLY_JSON" ;; esac
+
 if [ $QUICK = 0 ]; then
   echo "--- long exposures ---"
   shoot 30 100
@@ -102,7 +117,7 @@ else bad "the camera did not drop off USB" "$((USB1-USB0)) connect/disconnect ev
 cyc=$(curl -s -m 10 "$URL/camera" | python3 -c "import json,sys; print(json.load(sys.stdin).get('usb_power_cycles'))")
 echo "        USB power cycles since the service started: $cyc"
 
-docker exec indiserver rm -rf "$OUT" 2>/dev/null
+docker exec "$CONTAINER" rm -rf "$OUT" 2>/dev/null
 echo
 echo "=== $PASS passed, $FAIL failed ==="
 [ $FAIL = 0 ]

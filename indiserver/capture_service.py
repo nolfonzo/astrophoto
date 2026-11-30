@@ -7,9 +7,12 @@ and reuses it for every frame, through the python-gphoto2 bindings.
 
 Why one session (measured on the a6400, 2026-11-30):
 
-- Opening a session costs 20 s on this camera: `Get object handles` stalls and
-  libgphoto2 waits out its timeout. With a new `gphoto2` process per frame,
-  every frame paid it, so no timelapse interval under ~30 s was ever kept.
+- With libgphoto2 2.5.31, opening a session cost 20 s on this camera (`Get
+  object handles` stalls and the library waits out its timeout). A new
+  `gphoto2` process per frame paid that every frame, so no timelapse interval
+  under ~30 s was ever kept. The pinned 2.5.34 opens in about 1.5 s, but one
+  session is still what makes a frame cost 4 s rather than 6, and it is what
+  lets the service notice a camera that has gone.
 - A 30 s exposure needed more than the 60 s the subprocess was given. The
   process was killed mid-exposure and the camera stopped answering ("PTP
   Timeout") until its cable was pulled. Nothing here is ever killed: a frame
@@ -66,7 +69,7 @@ DRAIN_MAX_S   = float(os.environ.get('DRAIN_MAX_S', '15'))
 # or the cable was just put back) before giving up on a frame.
 CAMERA_WAIT_S = float(os.environ.get('CAMERA_WAIT_S', '30'))
 # An unused session is closed after this long, which returns the camera to the
-# state it sits in between uses today. The next frame pays the 20 s again.
+# state it sits in between uses. The next frame opens a new one (~1.5 s).
 IDLE_CLOSE_S  = float(os.environ.get('SESSION_IDLE_S', '300'))
 
 # Last resort for a camera that is on USB but answers nothing: cut power to
@@ -251,7 +254,8 @@ class Session:
     @staticmethod
     def detect():
         """Camera models on USB right now. Fast: no session is opened."""
-        return [name for name, _addr in gp.check_result(gp.gp_camera_autodetect())]
+        cams = gp.check_result(gp.gp_camera_autodetect())
+        return [cams.get_name(i) for i in range(cams.count())]
 
     def is_open(self):
         return self._cam is not None

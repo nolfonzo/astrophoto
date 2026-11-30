@@ -467,7 +467,7 @@ it tells you:
 |---|---|---|
 | One frame fails | Tries it again after 3 s, then skips it and carries on | "Frame 12/900 failed, carrying on: …" |
 | Three frames in a row fail | Stops the run | "Stopped at frame 14/900 after 3 failed frames in a row. Last reason: …" |
-| The camera restarts itself or is switched off and on | Opens a new connection (about 20 s) and carries on | Usually nothing; at most one skipped frame |
+| The camera restarts itself or is switched off and on | Opens a new connection (a few seconds) and carries on | Usually nothing; at most one skipped frame |
 | The camera is on USB but answers nothing | Cuts power to the Pi's USB ports for 6 s, which the camera takes as its cable being pulled, then reconnects | "The camera had stopped answering; its USB power was cycled and it is back." |
 | The camera is not on USB at all | Waits 30 s for it, per attempt | "No camera on USB. Is it switched on, with USB Connection set to PC Remote?" |
 | The mode dial is not on M | Refuses the frame | "The camera's mode dial is on 'A'. Turn it to M." |
@@ -529,7 +529,7 @@ power on a running Pi risks the card and loses the clock.
 | `/astro camera a6400\|a6700` | Switch body |
 | `/astro defaults frames=N exposure=S iso=N` | Change the camera's baseline settings |
 | `/astro defaults load` | Reset the active settings to the baseline |
-| `/astro battery` | Battery level. Takes about 20 s if the camera has been idle |
+| `/astro battery` | Battery level |
 | `/astro limits` | Exposure and ISO limits |
 | `/astro exposures` | Valid shutter speeds |
 | `/astro isos` | Valid ISO values |
@@ -667,12 +667,21 @@ As of 2026-11-30 (evening). Each was reproduced, not guessed.
   the count `/astro archive session` reports against the run's frames before
   deleting from the Pi.
 - **The Chile rig has none of this yet.** Its Node-RED has the Telegram
-  changes; its Pi still runs the old bridge and capture service and its
-  camera library has not been checked.
+  changes; its Pi still runs the old bridge and capture service. It needs
+  `git pull`, `docker compose up -d --build` and `bash test_camera.sh` with
+  the camera attached.
 - **Not yet tried:** a real dusk run outdoors, a run on a powerbank, the
   a6700, the Pi's own Wi-Fi network in the field.
 
 ## Fixed
+
+2026-11-30, third round: every container is now built from a pinned recipe
+(base images by digest, the camera library and Python packages by version
+and checksum), so a rebuild gives the image that was tested. The camera
+library moved to 2.5.34 with it: the connection opens in about 1.5 s where it
+took 20, and a service killed with the connection open no longer leaves the
+camera stuck (killed in the middle of an exposure still does, and the USB
+power cut still clears it).
 
 2026-11-30, second round (each tested; the Telegram ones in a dry run and
 then on the Sydney server):

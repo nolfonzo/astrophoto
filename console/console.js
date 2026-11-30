@@ -507,7 +507,7 @@
     if (window.confirm("Restart the Pi? It takes about a minute.")) pub("command/power", { action: "reboot" });
   });
   $("batt").addEventListener("click", function () {
-    $("c-batt").textContent = "asking… (up to 20 s)";
+    $("c-batt").textContent = "asking…";
     pub("query/battery");
   });
 

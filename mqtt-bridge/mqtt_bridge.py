@@ -1152,7 +1152,7 @@ def capture_one_frame(output, prefix, iso, exposure, snap=False, quality=None):
     req = _urllib.Request(url, data=payload, headers={'Content-Type': 'application/json'})
     try:
         # Twice the exposure covers a camera running its own dark frame; the
-        # rest covers a 20 s session open, a wait for a restarting camera and
+        # rest covers a session open, a wait for a restarting camera, a USB power cycle and
         # the download.
         with _urllib.urlopen(req, timeout=exposure * 2 + 180) as resp:
             return json.loads(resp.read())
@@ -1807,7 +1807,7 @@ def handle_message(topic, payload):
             import urllib.request as _urllib
             try:
                 url = f'http://{INDI_HOST}:{CAPTURE_SERVICE_PORT}/battery'
-                # Opening a session on the a6400 takes 20 s.
+                # Opens a session if none is open; allow for a stuck camera being revived.
                 with _urllib.urlopen(url, timeout=75) as r:
                     reply = json.loads(r.read())
             except Exception as e:

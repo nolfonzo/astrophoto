@@ -1,0 +1,6 @@
+# The versions the bridge was running on pi4-astro-oz when they were pinned
+# (2026-11-30). The Pillow hash is the linux/arm64, Python 3.11 wheel.
+paho-mqtt==2.1.0 \
+    --hash=sha256:6db9ba9b34ed5bc6b6e3812718c7e06e2fd7444540df2455d2c51bd58808feee
+Pillow==12.3.0 \
+    --hash=sha256:bcb46e2f9feff8d06323983bd83ed00c201fdcab3d74973e7072a889b3979fcd
