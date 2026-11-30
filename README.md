@@ -200,13 +200,28 @@ answered with `event/error`; it is never changed to something else.
 
 ## Testing
 
+Two scripts, both run on the Pi.
+
 ```bash
 bash test_mqtt.sh
 ```
 
 checks queries, settings, named profiles and refusals against the Pi's broker.
 It needs no camera and takes no pictures. It saves and removes three profiles
-whose names start with `_test_`.
+whose names start with `_test_`. It publishes on the live topics, so the
+Telegram bot relays what it does.
+
+```bash
+bash test_camera.sh          # about 4 minutes
+bash test_camera.sh --quick  # no long exposures, about 1 minute
+```
+
+checks that the camera is driven correctly: several frames in one session,
+an ISO change that shows up in the file, snapping, a 30 s exposure, a bulb
+exposure, an aborted bulb, and that the camera never dropped off USB. It
+needs the camera attached and takes about 20 pictures, which it deletes. It
+talks to the capture service directly, so nothing reaches Telegram. **Run it
+after any change to the image, the library, the camera body or the Pi.**
 
 ## Mount
 

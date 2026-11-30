@@ -1131,10 +1131,12 @@ def _run_capture(params):
         longest = max(exposure, exp_start, exp_end) if doing_exp_ramp else exposure
         if longest + FRAME_OVERHEAD_S > interval:
             actual = longest + FRAME_OVERHEAD_S
-            pub('event/info', {'message': (
-                f'\u26a0\ufe0f A {_fmt_exposure(longest)} s exposure takes about {actual:.0f} s a frame, '
-                f'longer than the {interval:.0f} s interval. Frames will be about {actual:.0f} s apart '
-                f'and the run about {frames * actual / 60:.0f} min instead of {frames * interval / 60:.0f}.')})
+            msg = (f'\u26a0\ufe0f A {_fmt_exposure(longest)} s exposure takes about {actual:.0f} s a frame, '
+                   f'longer than the {interval:.0f} s interval. Frames will be about {actual:.0f} s apart')
+            if frames * (actual - interval) >= 60:
+                msg += (f', and the run about {frames * actual / 60:.0f} min '
+                        f'instead of {frames * interval / 60:.0f}')
+            pub('event/info', {'message': msg + '.'})
 
     # --- Delayed start ---
     if delay_start > 0:
