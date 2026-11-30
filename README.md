@@ -64,6 +64,17 @@ Measured on the a6400; the reasons are in the docstring of
 - Up to 30 s the camera times the exposure; above that the service holds the
   shutter open itself (bulb).
 
+### What the capture container is allowed to do
+
+`indiserver` runs `privileged` with `pid: host`, which is a lot. It needs
+the USB devices and their power switching (camera, `uhubctl`), the system
+clock (`command/time`), and the Pi's own `systemctl` for a clean shutdown
+(`command/power`). Its `stop_grace_period` is 60 s so that stopping it during
+an exposure lets the frame finish and the session close; a session cut off
+is what leaves the camera answering nothing. The broker has no password and
+listens on every interface: fine on a home network or a phone hotspot, not on
+a network you do not control.
+
 ### The base image
 
 `indiserver/Dockerfile` builds on `astrophoto-indiserver-base:2026-08`, an
@@ -117,11 +128,13 @@ script is bind-mounted as a single file, so after a pull that changes
 | Variable | Default | Meaning |
 |---|---|---|
 | `TZ` | `Australia/Sydney` | Timezone for frame names and logs |
-| `SHOTS_KEEP` | `200` | Raw frames kept on the Pi before older nights are deleted |
+| `SHOTS_KEEP` | `0` | `0`: nothing is deleted automatically. `N`: past N raw frames, whole older nights are deleted, archived or not |
 | `MAX_FAILED_FRAMES` | `3` | Failed frames in a row that end a run |
 | `LOW_BATTERY_PERCENT` | `20` | Camera battery level that draws one warning per run |
 | `SESSION_IDLE_S` | `300` | Seconds before an unused camera session is closed |
 | `USB_POWER_CYCLE_HUBS` | `2 1-1` | Hubs `uhubctl` switches to revive a stuck camera (Pi 4). Empty to disable |
+| `MIN_FREE_GB` | `1` | Free space below which a run is refused or stopped |
+| `PROGRESS_EVERY_S` | `900` | Seconds between progress lines during a run |
 
 Only the first three are passed through by `docker-compose.yml` today; the
 rest take their defaults unless added there.
@@ -152,9 +165,12 @@ frame_YYYYMMDD_HHMMSS_NNNN_1.json           ISO, exposure, frame number, run
 `YYYYMMDD_HHMMSS` is the moment the run started and is the run's ID. `NNNN` is
 the frame number within the run.
 
-After each run, if more than `SHOTS_KEEP` raw frames are on the Pi, whole
-older nights are deleted, oldest first. The most recent night is never
-deleted. A night runs noon to noon.
+Nothing is deleted automatically (`SHOTS_KEEP=0`). Frames leave the Pi when
+the site server archives them or on `command/delete`. A run is refused, or
+stops, when less than `MIN_FREE_GB` is free. A night runs noon to noon.
+
+A focus check adds a full-size `..._1.JPG` beside the raw and a
+`..._1_focus.jpg` crop.
 
 ## MQTT interface
 
@@ -173,7 +189,10 @@ All topics are under `astrophoto/`. Payloads are JSON.
 | `command/profile/add` | `{"name": "<name>", …any capture keys}` |
 | `command/defaults` | `{"frames": 1, "exposure": 0.01, "iso": 400}`: the camera's baseline |
 | `command/defaults/load` | none: active settings back to the baseline |
-| `command/delete` | `{"files": [...]}`, `{"session": "YYYYMMDD"}` or `{"all": true}` |
+| `command/delete` | `{"files": [...]}`, `{"session": "YYYYMMDD"}` or `{"all": true}`. Names only, inside `shots/`; a night or everything is refused during a run |
+| `command/capture` with `"focus": true` | One frame with a full-size JPEG; answered with a 100% crop around the brightest point and a sharpness number |
+| `command/time` | `{"epoch": seconds}`: the sender's clock. Taken only if the Pi has not synchronised from the internet |
+| `command/power` | `{"action": "shutdown"}` or `"reboot"`. Refused during a run |
 
 ### Queries
 
@@ -244,6 +263,8 @@ The Star Adventurer 2i is not controlled. What exists:
   (`indi_staradventurer2i_telescope` among them)
 - nothing starts them, and the bridge has no mount commands
 - `/astro track` in Telegram replies "Mount not connected yet"
+- the USB power cut that revives a stuck camera switches every USB port on
+  the Pi, so a mount on a USB cable will lose its link for those seconds
 
 ## Leftovers
 

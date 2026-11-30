@@ -45,6 +45,7 @@
 <tr><td class="c">/astro capture <span class="opt">exposure=S iso=N frames=N</span></td><td class="d">Override anything</td></tr>
 <tr><td class="c">/astro capture <span class="opt">interval=S duration=S</span></td><td class="d">&hellip;makes it a timelapse</td></tr>
 <tr><td class="c">/astro preview <span class="opt">exposure=S iso=N</span></td><td class="d">Quick daylight frame</td></tr>
+<tr><td class="c">/astro focus <span class="opt">exposure=S iso=N</span></td><td class="d">Full-size crop + sharpness number</td></tr>
 <tr><td class="c">/astro last</td><td class="d">Resend last frame</td></tr>
 <tr><td class="c">/astro abort</td><td class="d">Stop the run</td></tr>
 <tr><td class="c">/astro status</td><td class="d">State, camera, active profile</td></tr>
@@ -119,12 +120,12 @@ with the <b>run id</b> (<code>YYYYMMDD_HHMMSS</code>). Keep it.<br>
 <b>2.</b> When it finishes: <code>/astro archive session &lt;night&gt;</code>
 <b>moves</b> the frames from the Pi to the server.<br>
 <b>3.</b> <code>/astro render &lt;run id&gt;</code> stitches the previews into an MP4
-at 24&thinsp;fps (675 frames = 28&thinsp;s). <i>Render is not working yet.</i><br>
+at 24&thinsp;fps (675 frames = 28&thinsp;s).<br>
 <b>Night</b> = <code>YYYYMMDD</code> of the morning it ends (noon to noon).
-Past 200 frames the Pi deletes older nights, never the latest.
+The Pi deletes nothing by itself; a full card stops a run (~1,700 frames fit).
 </div>
 <table>
-<tr><td class="c">/astro sessions</td><td class="d">Runs on the Pi, by run id</td></tr>
+<tr><td class="c">/astro sessions</td><td class="d">Runs on the Pi: run id and night</td></tr>
 <tr><td class="c">/astro shots &lt;night&gt;</td><td class="d">Frames + thumbnails</td></tr>
 <tr><td class="c">/astro archive last | &lt;frame&gt;</td><td class="d">Archive one frame</td></tr>
 <tr><td class="c">/astro archived <span class="opt">[night]</span></td><td class="d">Browse the archive</td></tr>
@@ -134,7 +135,7 @@ Past 200 frames the Pi deletes older nights, never the latest.
 </section>
 
 <section>
-<h2>Camera</h2>
+<h2>Camera and Pi</h2>
 <table>
 <tr><td class="c">/astro camera</td><td class="d">Camera, limits, defaults</td></tr>
 <tr><td class="c">/astro camera a6400|a6700</td><td class="d">Switch body</td></tr>
@@ -144,6 +145,8 @@ Past 200 frames the Pi deletes older nights, never the latest.
 <tr><td class="c">/astro limits</td><td class="d">Exposure and ISO limits &mdash; outside them is an error, never a silent clamp</td></tr>
 <tr><td class="c">/astro exposures</td><td class="d">Valid shutter speeds</td></tr>
 <tr><td class="c">/astro isos</td><td class="d">Valid ISO values</td></tr>
+<tr><td class="c">/astro shutdown <span class="opt">confirm</span></td><td class="d">Shut the Pi down <b>before</b> removing power</td></tr>
+<tr><td class="c">/astro restart <span class="opt">confirm</span></td><td class="d">Restart the Pi (about a minute)</td></tr>
 </table>
 </section>
 
@@ -153,7 +156,7 @@ Past 200 frames the Pi deletes older nights, never the latest.
 <b>1.</b> Camera <b>on</b>, dial to <b>M</b>. Switched off it only charges
 (&ldquo;charging mode&rdquo;) and cannot be controlled.<br>
 <b>2.</b> Menu &rarr; Setup &rarr; USB Connection &rarr; <b>PC Remote</b>.<br>
-<b>3.</b> <code>/astro preview</code> to confirm the link.
+<b>3.</b> <code>/astro preview</code> to confirm the link, <code>/astro focus</code> to focus.
 </div>
 </section>
 
@@ -165,7 +168,9 @@ only after 3 in a row.<br>
 <b>A camera that stops answering</b> is revived by the Pi cutting USB power
 for 6&thinsp;s. The bot tells you when it has.<br>
 <b>&ldquo;No camera on USB&rdquo;:</b> camera on, dial on M, PC Remote. Then
-pull the USB cable and put it back.
+pull the USB cable and put it back.<br>
+<b>No mobile signal:</b> no Telegram. Join the Pi&rsquo;s own Wi-Fi and open
+<code>10.42.0.1:8080/console/</code> &mdash; capture, focus, abort, shut down.
 </div>
 </section>
 
@@ -177,8 +182,8 @@ on this APS-C body: 16&thinsp;mm &rarr; ~21&thinsp;s, 20&thinsp;mm &rarr; ~17&th
 For pin-point stars at 100%, about half that.<br>
 <b>Bulb is automatic</b> above 30&thinsp;s.<br>
 <b>Mount control is not implemented</b> &mdash; <code>/astro track</code> says so.<br>
-<b>Not working yet:</b> <code>render</code> and the reply to
-<code>profiles</code>. See the guide.
+<b>While a run goes:</b> one progress line every 15&thinsp;min;
+<code>/astro status</code> any time (frame, card space).
 </div>
 </section>
 

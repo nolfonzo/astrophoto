@@ -80,6 +80,19 @@ settings it uses the `daylight` profile (1/500 s, ISO 100).
 
 `/astro last` resends the most recent frame.
 
+**Checking focus.** The frame the bot sends is a quarter of the sensor's
+width, too small to show whether a star is sharp. For that:
+
+```
+/astro focus                           — at the focus-check settings (1/60 s, ISO 6400)
+/astro focus exposure=2 iso=6400       — for stars
+```
+
+It takes one frame and sends back a full-size crop around the brightest thing
+in it (a star, the moon, a distant light), with a sharpness number. The
+number means nothing by itself: turn the focus ring a little, run it again,
+and keep going while it rises.
+
 ---
 
 ## 3. Capturing
@@ -160,6 +173,11 @@ If it is shorter the run still works, but the frames come as fast as the
 camera allows instead, the run takes longer than you asked, and the bot tells
 you so when it starts.
 
+A profile's length can be changed for one run: `profile=indoor interval=30
+duration=7200` is a two-hour timelapse at the indoor settings, and
+`profile=timelapse-night-sky frames=20` stops after 20 frames. Whichever of
+`frames` and `duration` you give replaces the profile's own.
+
 Half a timelapse is refused, not guessed at: `duration` without `interval`, or
 `interval` without `frames` or `duration`, replies with an error. `frames` on
 its own is a burst (section 3), not a timelapse.
@@ -169,8 +187,9 @@ its own is a burst (section 3), not a timelapse.
 When a timelapse starts, the bot sends its **run ID** (`YYYYMMDD_HHMMSS`).
 Keep it: the render command needs it.
 
-While it runs the bot sends one line per frame ("Frame 3/900 done · next in
-5s"), so a long run is a long thread. Mute the chat if that is too much.
+While it runs the bot sends a progress line after the first frame and then
+every 15 minutes ("Frame 113/675 done · about 75 min to go"), plus a line for
+any frame that fails. `/astro status` gives the current frame at any time.
 
 **Interval guide**
 
@@ -343,10 +362,17 @@ and then deleted from the Pi. Frames already on the server are skipped.
 /astro delete all confirm                — deletes everything on the Pi
 ```
 
-The Pi also tidies itself. After a run finishes, if it holds more than 200
-raw frames (`SHOTS_KEEP`), it deletes whole older nights, oldest first, until
-it is back under. The most recent night is never touched. Archive what you
-want to keep.
+**The Pi deletes nothing by itself.** Frames leave it only when you archive
+them or delete them. What stops a run instead is a full card:
+
+- `/astro status` shows the free space and how many frames that is.
+- A run that will not fit says so when it starts, and how many frames will.
+- With less than 1 GB free, a run is refused, or stops where it is, with
+  "the Pi's card is full".
+
+A 64 GB card holds about 1,700 frames. (The old rule, deleting older nights
+past a frame count, can be switched back on with `SHOTS_KEEP` in `.env`. It
+deleted unarchived work, and one sunset run was over its limit.)
 
 ---
 
@@ -390,7 +416,7 @@ roughly half that again.
 
 **While it runs**
 
-- The bot sends a line after every timelapse frame.
+- The bot sends a progress line every 15 minutes, and one for any failed frame.
 - `/astro status` shows the current frame and the total.
 - `/astro last` sends the latest frame.
 
@@ -402,11 +428,33 @@ de-flickering or grading, work from the ARW files in the archive.
 ## 11. The web console
 
 The Pi serves its own control page: `http://<the Pi's address>:8080/console/`.
-It talks straight to the Pi, so capturing and profiles work from any device on
-the same network, including a phone hotspot with no internet. Archive and
-render still go through the site's server.
+It talks straight to the Pi and needs no internet, so it is what you use when
+there is no mobile signal and Telegram cannot reach you.
+
+What it does:
+
+- **Capture** with any profile, edited or not. A ramped profile keeps its
+  ramp; the page shows it. Edited settings can be saved as a new profile.
+- **Focus check**, the same full-size crop as `/astro focus`.
+- **Status**: the frame a run is on, the card's free space, a battery check.
+- **Abort**, always available.
+- **Shut down** and **Restart** the Pi.
+- **Sets the Pi's clock** from your phone when it connects, if the Pi has not
+  got the time from the internet. The Pi has no clock of its own and wakes
+  believing it is the moment it was last switched off.
+- Lists the runs on the Pi with the night each belongs to.
+
+What it does not do: archive and render. Those run on the site's server and
+are Telegram commands.
+
+**With no network at all.** If the Pi finds none of the networks it knows, it
+starts its own (set up once with `pi-astro-ap.sh`). Join it from the phone and
+open `http://10.42.0.1:8080/console/`. The phone will say the network has no
+internet; stay on it. Once the Pi has started its own network it stays on it
+until restarted.
 
 `http://<the Pi's address>:8080/` lists the frames on the Pi.
+`http://<the Pi's address>:8080/console/test.html` runs the page's own checks.
 
 ---
 
@@ -425,6 +473,8 @@ it tells you:
 | The mode dial is not on M | Refuses the frame | "The camera's mode dial is on 'A'. Turn it to M." |
 | The battery reaches 20% | Carries on | One "Camera battery is at 20%" line |
 | Something inside the bridge breaks | Ends the run, goes back to idle | "Capture stopped by an internal error: …" |
+| The card fills | Stops the run; nothing is deleted | "Stopped at frame 512/675: the Pi's card is full" |
+| `/astro abort`, then a new capture straight away | Refuses the new one until the old frame finishes | "The last run is still finishing its frame. Try again in a few seconds." |
 
 The USB power cut affects everything plugged into the Pi's USB ports, not
 only the camera. It happens at most once every two minutes.
@@ -434,6 +484,10 @@ and put it back, or take its battery out for a few seconds. The power switch
 alone does not always do it.
 
 **After the run** the summary says how many frames failed, if any.
+
+**Before removing power:** `/astro shutdown confirm`, or Shut down in the web
+console, then wait for the Pi's green light to stop flashing. Pulling the
+power on a running Pi risks the card and loses the clock.
 
 ---
 
@@ -451,6 +505,7 @@ alone does not always do it.
 | `/astro capture [frames=N] [exposure=S] [iso=N]` | Override anything |
 | `/astro capture interval=S (frames=N \| duration=S) …` | A timelapse |
 | `/astro preview [exposure=S] [iso=N]` | One quick frame |
+| `/astro focus [exposure=S] [iso=N]` | A full-size crop around the brightest point, with a sharpness number |
 | `/astro last` | Resend the last frame |
 | `/astro abort` | Stop the run |
 
@@ -495,6 +550,13 @@ alone does not always do it.
 
 `<night>` is `YYYYMMDD`, `<run id>` is `YYYYMMDD_HHMMSS`, `<frame id>` is
 `HHMMSS_N`. See [Two kinds of ID](#two-kinds-of-id).
+
+### The Pi
+
+| Command | What it does |
+|---|---|
+| `/astro shutdown confirm` | Shut the Pi down safely. Refused during a run |
+| `/astro restart confirm` | Restart the Pi; back in about a minute |
 
 ### Mount
 
@@ -593,36 +655,43 @@ make your own and use it:
 
 # Known problems
 
-As of 2026-11-30. Each was reproduced, not guessed.
+As of 2026-11-30 (evening). Each was reproduced, not guessed.
 
-- **`/astro render` fails.** The Node-RED command has a mistake that stops it
-  as soon as it finds frames to render, and nothing is sent back. Until it is
-  fixed there is no MP4 from Telegram; the frames themselves are safe.
-- **`/astro profiles` gets no reply in Telegram.** The Pi answers, but
-  Node-RED does not recognise the answer. The built-in list is in this guide;
-  the web console shows your own.
 - **`/astro defaults` on its own shows the active settings, not the
   baseline.** `/astro camera` shows the baseline.
-- **`/astro sessions` shows run IDs, but `shots`, `archive session` and
-  `delete session` want the night.** Use the night as described in
-  [Two kinds of ID](#two-kinds-of-id), not the ID the list prints.
-- **A timelapse sends one Telegram line per frame.** 675 for a sunset run.
-- **The Pi deletes older nights once it holds more than 200 frames**, whether
-  or not they were archived, and one sunset run is 675. It never deletes the
-  latest night and now says what it deleted, but on a trip of two nights the
-  second night's first finished run removes the first night. Until this rule
-  changes, raise `SHOTS_KEEP` in `.env` before a trip.
-- **The web console gets timelapses wrong.** Its "Duration (min)" is sent as
-  seconds, a ramped profile loaded there runs without its ramp, and saving
-  over an existing profile stores the wrong settings. Single shots and
-  bursts from it are fine. Use Telegram for timelapses for now.
-- **`/astro shots` and `/astro archived` print the same frame ID for every
-  frame of a run** (always ending `_1`). The IDs the bot sends as frames are
-  taken are right.
-- **Not yet tried:** a real dusk run outdoors, a run on battery, the a6700,
-  and the Chile rig with any of the changes below.
+- **`/astro shots`, `archive session` and `delete session` take the night;
+  `render` takes the run ID.** `/astro sessions` now shows both for every
+  run, but they are still two different IDs.
+- **Archiving trusts a file that is already there.** If a transfer to the
+  server was cut off part-way, the partial file can count as archived. Check
+  the count `/astro archive session` reports against the run's frames before
+  deleting from the Pi.
+- **The Chile rig has none of this yet.** Its Node-RED has the Telegram
+  changes; its Pi still runs the old bridge and capture service and its
+  camera library has not been checked.
+- **Not yet tried:** a real dusk run outdoors, a run on a powerbank, the
+  a6700, the Pi's own Wi-Fi network in the field.
 
 ## Fixed
+
+2026-11-30, second round (each tested; the Telegram ones in a dry run and
+then on the Sydney server):
+
+- `/astro render` failed twice over: a wrong name, then a module that does
+  not exist where it was used. It renders.
+- `/astro profiles` never answered. It lists single shots and timelapses.
+- `/astro shots` and `/astro archived` showed the same frame ID for every
+  frame of a run, and `/astro archive <id>` then moved frame 1.
+- The Pi deleted older nights past 200 frames, archived or not. It deletes
+  nothing by itself now; a full card stops a run with that reason.
+- The web console sent "Duration (min)" as seconds, dropped the ramp of a
+  ramped profile, and saved the wrong settings over an existing profile.
+- `profile=indoor interval=30 duration=7200` took one frame, because the
+  profile's `frames=1` won. What you type wins.
+- A timelapse sent one Telegram line per frame. First frame, then every 15
+  minutes.
+- New: `/astro focus`, `/astro shutdown`, `/astro restart`, the clock set
+  from the phone, the Pi's own Wi-Fi network as a fallback.
 
 2026-11-30, from an independent read of the code (tested with the camera
 stubbed, then on the rig):
