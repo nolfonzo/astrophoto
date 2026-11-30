@@ -1,34 +1,25 @@
-FROM ubuntu:22.04
+# The capture service, on top of a base image that is known to drive the
+# a6400 correctly. The base cannot be rebuilt from a recipe any more
+# (Dockerfile.base says why), so it is named here and must exist locally:
+#
+#   docker load < astrophoto-indiserver-base-2026-08.tar.gz
+#
+# If it is missing this build fails, which is the point: the alternative is
+# a build that succeeds with a library that cannot take long exposures.
+ARG BASE_IMAGE=astrophoto-indiserver-base:2026-08
+FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Add INDI official PPA for up-to-date drivers (includes Sony gphoto fixes)
-RUN apt-get update && apt-get install -y software-properties-common \
-    && add-apt-repository -y ppa:mutlaqja/ppa \
-    && apt-get update && apt-get install -y \
-    indi-bin \
-    indi-gphoto \
-    indi-eqmod \
-    gphoto2 \
-    libgphoto2-dev \
-    python3 \
-    udev \
-    libimage-exiftool-perl \
-    tzdata \
-    && rm -rf /var/lib/apt/lists/*
-
-# Added as its own layer, after the one above, on purpose. That layer takes
-# libgphoto2 from the INDI PPA at whatever version is current on the day it is
-# built, and the capture service is tested against the one a rig already has
-# (pi4-astro-oz: 2.5.31+202602011137). A separate layer leaves it cached.
-#   python3-gphoto2  the session the capture service holds open
+#   python3-gphoto2  the session the capture service holds open. It comes from
+#                    Ubuntu and uses the libgphoto2 already in the base.
 #   uhubctl          USB power cycling, the last resort for a stuck camera
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-gphoto2 \
     uhubctl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -c "import gphoto2 as gp; v = gp.gp_library_version(gp.GP_VERSION_SHORT)[0]; print('libgphoto2', v); assert not v.startswith('2.5.27'), 'stock libgphoto2 2.5.27: no Bulb on the a6400'"
 
-# INDI server + capture service ports
 EXPOSE 7624 7625
 
 COPY entrypoint.sh /entrypoint.sh

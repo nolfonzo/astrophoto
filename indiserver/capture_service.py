@@ -313,16 +313,26 @@ class Session:
         w.set_value(value)
         self._cam.set_single_config(name, w)
         got = self._get(name)
-        if got != value:
+        if not self._same(got, value):
             # One more go: the a6400 steps to the value and can stop one short.
             w = self._cam.get_single_config(name)
             w.set_value(value)
             self._cam.set_single_config(name, w)
             got = self._get(name)
-        if got != value:
+        if not self._same(got, value):
             raise CameraError(f'The camera would not take {name}={value} '
                               f'(it reports {got}). Is the mode dial on M?')
         return True
+
+    @staticmethod
+    def _same(got, want):
+        """Is the value read back the one asked for? libgphoto2 versions name
+        the same shutter speed differently ('30' and '300/10'), so numbers
+        are compared as numbers."""
+        if got == want:
+            return True
+        a, b = _seconds_of(str(got)), _seconds_of(str(want))
+        return a is not None and b is not None and abs(a - b) <= 0.02 * b
 
     def _drain(self):
         """Read events until the camera has been silent for DRAIN_QUIET_S.
