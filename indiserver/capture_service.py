@@ -1,48 +1,78 @@
 #!/usr/bin/env python3
 """
-Camera capture service — runs inside the indiserver container.
+Camera capture service - runs inside the indiserver container.
 
-Single point of camera hardware control.  Decides gphoto2 (discrete shutter)
-vs INDI Bulb based on exposure duration and the caller's engine preference.
+The only thing that talks to the camera. It holds ONE libgphoto2 session open
+and reuses it for every frame, through the python-gphoto2 bindings.
+
+Why one session (measured on the a6400, 2026-11-30):
+
+- Opening a session costs 20 s on this camera: `Get object handles` stalls and
+  libgphoto2 waits out its timeout. With a new `gphoto2` process per frame,
+  every frame paid it, so no timelapse interval under ~30 s was ever kept.
+- A 30 s exposure needed more than the 60 s the subprocess was given. The
+  process was killed mid-exposure and the camera stopped answering ("PTP
+  Timeout") until its cable was pulled. Nothing here is ever killed: a frame
+  is a function call that returns or raises.
+- Pressing the shutter while the camera is still reporting the previous frame
+  makes the a6400 restart itself (it drops off USB for ~6 s). After every
+  frame the session is drained until the camera has been silent for a second.
+  Do not remove `_drain`.
 
 API
 ---
 POST /capture  {"exposure": float, "iso": int, "prefix": str, "output": str,
-                "engine": "auto"|"star"|"daytime",
-                "sensor": {"max_x":int, "max_y":int, "pixel_um":float, "bits":int}}
-             → {"ok": true,  "file": "/shots/frame_xxx_1.fits"}
-             → {"ok": false, "error": "..."}
-
-GET  /health → {"ok": true}
+                "snap": bool}
+             -> {"ok": true, "file": ..., "preview": ..., "exposure": float,
+                 "iso": int, "battery": "100%"}
+             -> {"ok": false, "error": "..."}
+               snap=true takes the nearest shutter speed the camera has
+               instead of refusing an in-between value (exposure ramps).
+POST /abort    closes the shutter of a bulb exposure in progress
+GET  /camera   what is known about the camera, without waiting on a capture
+GET  /battery  battery level (opens a session if none is open)
+GET  /speeds, /isos, /health
 """
 
-import glob
 import json
 import logging
+import math as _math
 import os
-import queue
-import re
-import socket
+import shutil
+import signal
 import subprocess
 import threading
 import time
-import xml.etree.ElementTree as ET
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import gphoto2 as gp
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger(__name__)
 
-INDI_HOST   = 'localhost'
-INDI_PORT   = int(os.environ.get('INDI_PORT', '7624'))
-CAMERA_DEV  = os.environ.get('CAMERA_DEVICE', 'GPhoto CCD')
 SERVICE_PORT = int(os.environ.get('CAPTURE_SERVICE_PORT', '7625'))
-# Sony a6400 gphoto2 discrete speeds go up to 30s and are reliable.
-# INDI Bulb via PTP is unreliable on Sony (shutter timing not respected).
-# Only use INDI Bulb when explicitly requested via engine='star'.
 
-_DEFAULT_SENSOR = {'max_x': 6000, 'max_y': 4000, 'pixel_um': 3.91, 'bits': 14}
+# Seconds of silence from the camera that count as "finished with that frame".
+DRAIN_QUIET_S = float(os.environ.get('DRAIN_QUIET_S', '1.0'))
+DRAIN_MAX_S   = float(os.environ.get('DRAIN_MAX_S', '15'))
+# How long to wait for a camera that is not on USB right now (it is restarting,
+# or the cable was just put back) before giving up on a frame.
+CAMERA_WAIT_S = float(os.environ.get('CAMERA_WAIT_S', '30'))
+# An unused session is closed after this long, which returns the camera to the
+# state it sits in between uses today. The next frame pays the 20 s again.
+IDLE_CLOSE_S  = float(os.environ.get('SESSION_IDLE_S', '300'))
 
-_lock = threading.Lock()   # one capture at a time
+# Last resort for a camera that is on USB but answers nothing: cut power to
+# the Pi's USB ports, which the camera sees as its cable being pulled. On a
+# Pi 4 the four ports switch together and only when both hubs are told to, so
+# anything else plugged in loses power for the same few seconds. Empty to
+# disable.
+USB_POWER_HUBS  = os.environ.get('USB_POWER_CYCLE_HUBS', '2 1-1').split()
+USB_POWER_OFF_S = float(os.environ.get('USB_POWER_OFF_S', '6'))
+USB_POWER_MIN_GAP_S = 120    # never more often than this
+
+_lock  = threading.Lock()    # one camera operation at a time
+_abort = threading.Event()   # set by POST /abort; ends a bulb exposure early
 
 # ── Valid discrete camera settings (Sony a6400, 1/3-stop increments) ──────────
 # (seconds, gphoto2-config-string, display-label)
@@ -89,8 +119,6 @@ _ISO_VALUES = [
     (16000,'16000'),(20000,'20000'),(25600,'25600'),(32000,'32000'),
 ]
 
-import math as _math
-
 def _resolve_shutterspeed(exposure):
     """Find closest valid shutter speed in log space.
     Returns (matched, gphoto2_str, label). matched=True if within 2% of a valid value.
@@ -135,338 +163,355 @@ def _ensure_output_dir(output):
             log.warning(f'Could not chown {output}: {e}')
 
 
-# ── gphoto2 discrete shutter ──────────────────────────────────────────────────
+# ── The camera session ────────────────────────────────────────────────────────
 
-def _capture_gphoto2(exposure, iso, prefix, output):
-    errors = []
-
-    matched_s, ss, ss_label = _resolve_shutterspeed(exposure)
-    if not matched_s:
-        req = f'1/{round(1/exposure)}s' if exposure < 1 else f'{exposure}s'
-        errors.append(f'invalid shutter speed {req} (closest: {ss_label}s)')
-
-    iso_str = None
-    if iso is not None:
-        matched_i, iso_str, iso_label = _resolve_iso(iso)
-        if not matched_i:
-            errors.append(f'invalid ISO {iso} (closest: {iso_label})')
-
-    if errors:
-        raise ValueError('; '.join(errors))
-
-    _ensure_output_dir(output)
-    cmd = ['gphoto2', '--set-config', f'shutterspeed={ss}']
-    if iso_str is not None:
-        cmd += ['--set-config', f'iso={iso_str}']
-    cmd += [
-        '--capture-image-and-download',
-        '--filename', os.path.join(output, f'{prefix}_%n.%C'),
-        '--force-overwrite',
-    ]
-    log.info(f'gphoto2 discrete: shutterspeed={ss} iso={iso}')
-    t0 = time.time()
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if r.returncode != 0:
-        raise RuntimeError(f'gphoto2 failed: {r.stderr.strip()}')
-    log.info(f'gphoto2 done in {time.time()-t0:.1f}s')
-
-    candidates = sorted(glob.glob(os.path.join(output, f'{prefix}_*')),
-                        key=os.path.getmtime, reverse=True)
-    if not candidates:
-        raise RuntimeError('gphoto2 succeeded but no output file found')
-    jpegs = [f for f in candidates if f.lower().endswith(('.jpg', '.jpeg'))]
-    return jpegs[0] if jpegs else candidates[0]
+class CameraError(Exception):
+    """Something the person at the rig can act on. The text is shown to them."""
 
 
-# ── minimal INDI client for Bulb captures ─────────────────────────────────────
-
-class _IndiCapture:
-
-    def __init__(self):
-        self._sock = None
-        self._buf  = ''
-        self._q    = queue.Queue()
-        self._run  = False
-        self._iso_map = {}
-        self._upload_dir = '/shots'
-
-    def connect(self, timeout=30):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                self._sock = socket.create_connection((INDI_HOST, INDI_PORT), timeout=5)
-                self._sock.settimeout(120)
-                self._run = True
-                threading.Thread(target=self._reader, daemon=True).start()
-                self._send('<getProperties version="1.7"/>')
-                return
-            except OSError as e:
-                log.warning(f'INDI connect: {e}, retrying…')
-                time.sleep(2)
-        raise ConnectionError(f'Could not connect to INDI at {INDI_HOST}:{INDI_PORT}')
-
-    def close(self):
-        self._run = False
-        try: self._sock.close()
-        except Exception: pass
-
-    def _send(self, xml):
-        self._sock.sendall(xml.encode())
-
-    def _reader(self):
-        while self._run:
-            try:
-                data = self._sock.recv(65536)
-                if not data:
-                    break
-                self._buf += data.decode('utf-8', errors='replace')
-                self._parse()
-            except Exception as e:
-                if self._run:
-                    log.error(f'INDI reader: {e}')
-                break
-
-    def _parse(self):
-        while True:
-            self._buf = self._buf.lstrip()
-            if not self._buf:
-                return
-            if not self._buf.startswith('<'):
-                idx = self._buf.find('<')
-                if idx < 0: self._buf = ''; return
-                self._buf = self._buf[idx:]
-            m = re.match(r'<([A-Za-z]\w*)', self._buf)
-            if not m: self._buf = self._buf[1:]; continue
-            tag = m.group(1)
-            gt = self._buf.find('>')
-            if gt < 0: return
-            if self._buf[gt-1] == '/':
-                frag = self._buf[:gt+1]; self._buf = self._buf[gt+1:]
-                self._dispatch(tag, frag); continue
-            close = f'</{tag}>'
-            end = self._buf.find(close)
-            if end < 0: return
-            frag = self._buf[:end+len(close)]; self._buf = self._buf[end+len(close):]
-            if tag == 'setBLOBVector':
-                self._q.put({'tag': 'blob'})
-            else:
-                self._dispatch(tag, frag)
-
-    def _dispatch(self, tag, xml_str):
-        try:
-            self._q.put({'tag': tag, 'elem': ET.fromstring(xml_str)})
-        except ET.ParseError:
-            pass
-
-    def _wait_for(self, pred, timeout):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                ev = self._q.get(timeout=1)
-                if pred(ev): return ev
-            except queue.Empty:
-                pass
+def _seconds_of(choice):
+    """'1/20' -> 0.05, '32/10' -> 3.2, '30' -> 30.0. None for 'Bulb' and such."""
+    try:
+        if '/' in choice:
+            n, d = choice.split('/')
+            return float(n) / float(d)
+        return float(choice)
+    except (ValueError, ZeroDivisionError):
         return None
 
-    def _sw(self, name, **switches):
-        inner = ''.join(f'<oneSwitch name="{k}">{v}</oneSwitch>'
-                        for k, v in switches.items())
-        self._send(f'<newSwitchVector device="{CAMERA_DEV}" name="{name}">{inner}</newSwitchVector>')
 
-    def connect_device(self):
-        self._sw('CONNECTION', CONNECT='On', DISCONNECT='Off')
-
-    def disconnect_device(self):
-        try:
-            self._sw('CONNECTION', CONNECT='Off', DISCONNECT='On')
-            time.sleep(1)
-        except Exception:
-            pass
-
-    def wait_ready(self, timeout=60):
-        time.sleep(1)
-        self.connect_device()
-        deadline = time.time() + timeout
-        found = False
-        drain_until = None
-        while True:
-            now = time.time()
-            if drain_until:
-                if now > drain_until: break
-            elif now > deadline:
-                break
-            try:
-                ev = self._q.get(timeout=1)
-                e  = ev.get('elem')
-                if e is None or e.get('device') != CAMERA_DEV: continue
-                tag, name = ev['tag'], e.get('name', '')
-                if tag == 'defSwitchVector' and name == 'CCD_ISO':
-                    for c in e:
-                        if c.get('label', '').strip() and c.get('name', ''):
-                            self._iso_map[c.get('label').strip()] = c.get('name')
-                elif tag in ('defNumberVector', 'setNumberVector') and name == 'CCD_EXPOSURE':
-                    if not found:
-                        found = True
-                        drain_until = time.time() + 3
-            except queue.Empty:
-                if drain_until: break
-        return found
-
-    def set_upload_local(self, directory, prefix):
-        self._upload_dir = directory
-        self._sw('UPLOAD_MODE', UPLOAD_LOCAL='On', UPLOAD_CLIENT='Off', UPLOAD_BOTH='Off')
-        self._send(
-            f'<newTextVector device="{CAMERA_DEV}" name="UPLOAD_SETTINGS">'
-            f'<oneText name="UPLOAD_DIR">{directory}</oneText>'
-            f'<oneText name="UPLOAD_PREFIX">{prefix}</oneText>'
-            f'</newTextVector>'
-        )
-
-    def set_ccd_info(self, sensor):
-        self._send(
-            f'<newNumberVector device="{CAMERA_DEV}" name="CCD_INFO">'
-            f'<oneNumber name="CCD_MAX_X">{sensor["max_x"]}</oneNumber>'
-            f'<oneNumber name="CCD_MAX_Y">{sensor["max_y"]}</oneNumber>'
-            f'<oneNumber name="CCD_PIXEL_SIZE">{sensor["pixel_um"]}</oneNumber>'
-            f'<oneNumber name="CCD_PIXEL_SIZE_X">{sensor["pixel_um"]}</oneNumber>'
-            f'<oneNumber name="CCD_PIXEL_SIZE_Y">{sensor["pixel_um"]}</oneNumber>'
-            f'<oneNumber name="CCD_BITSPERPIXEL">{sensor["bits"]}</oneNumber>'
-            f'</newNumberVector>'
-        )
-
-    def set_capture_target_ram(self):
-        self._sw('CCD_CAPTURE_TARGET', RAM='On', **{'SD Card': 'Off'})
-
-    def set_iso(self, iso):
-        switch = self._iso_map.get(str(iso))
-        if not switch:
-            log.warning(f'ISO {iso} not in map ({list(self._iso_map.keys())}), skipping')
-            return
-        self._send(
-            f'<newSwitchVector device="{CAMERA_DEV}" name="CCD_ISO">'
-            f'<oneSwitch name="{switch}">On</oneSwitch>'
-            f'</newSwitchVector>'
-        )
-
-    def expose(self, seconds):
-        self._send(
-            f'<newNumberVector device="{CAMERA_DEV}" name="CCD_EXPOSURE">'
-            f'<oneNumber name="CCD_EXPOSURE_VALUE">{seconds}</oneNumber>'
-            f'</newNumberVector>'
-        )
-        seen = [False]; alerted = [False]
-
-        def done(ev):
-            e = ev.get('elem')
-            if e is None or ev['tag'] != 'setNumberVector': return False
-            if e.get('device') != CAMERA_DEV or e.get('name') != 'CCD_EXPOSURE': return False
-            state = e.get('state', '')
-            if state == 'Busy':   seen[0] = True; return False
-            if state == 'Alert':  alerted[0] = True; return True
-            return seen[0] and state == 'Ok'
-
-        self._wait_for(done, timeout=seconds + 120)
-        if alerted[0]:
-            raise RuntimeError('CCD_EXPOSURE returned Alert')
+_last_power_cycle = 0.0
 
 
-def _capture_indi_bulb(exposure, iso, prefix, output, sensor):
-    _ensure_output_dir(output)
-    indi = _IndiCapture()
-    try:
-        indi.connect(timeout=30)
-        if not indi.wait_ready(timeout=30):
-            raise RuntimeError('Camera driver not ready in INDI server')
-        indi.set_upload_local(output, prefix)
-        indi.set_ccd_info(sensor)
-        indi.set_capture_target_ram()
-        time.sleep(1)
-        if iso is not None:
-            indi.set_iso(iso)
-        log.info(f'INDI Bulb: {exposure}s iso={iso}')
-        t0 = time.time()
-        indi.expose(exposure)
-        log.info(f'INDI Bulb done in {time.time()-t0:.1f}s')
-    finally:
-        indi.disconnect_device()
-        indi.close()
+def _power_cycle_usb():
+    """Cut and restore USB power. Returns True if it was done.
 
-    candidates = sorted(
-        glob.glob(os.path.join(output, f'{prefix}*')),
-        key=os.path.getmtime, reverse=True
-    )
-    if not candidates:
-        raise RuntimeError('INDI capture succeeded but no output file found')
-    return candidates[0]
-
-
-# ── gphoto2 timed bulb (star engine, any duration) ───────────────────────────
-
-def _capture_gphoto2_bulb(exposure, iso, prefix, output):
-    """Timed bulb exposure using gphoto2 --bulb=N.
-
-    A single gphoto2 process holds the PTP connection open for the full
-    duration — open shutter, wait N seconds, close shutter, download.
-
-    Requires the camera dial to be in Manual mode.  gphoto2 will set the
-    shutter speed to 'bulb' automatically via --set-config.
-
-    Any ISO in the discrete list is valid; exposure duration is arbitrary.
+    Measured 2026-11-30: a session that ends without being closed (the process
+    killed, the port dropped) leaves the a6400 on USB but answering nothing,
+    reporting PTP status 0x2019 "busy" for good. A USB bus reset, a PTP device
+    reset request and a PTP cancel request all left it that way. Six seconds
+    without USB power brought it back, as pulling the cable does.
     """
-    iso_str = None
-    if iso is not None:
-        matched_i, iso_str, iso_label = _resolve_iso(iso)
-        if not matched_i:
-            raise ValueError(f'invalid ISO {iso} (closest: {iso_label})')
+    global _last_power_cycle
+    if not USB_POWER_HUBS or not shutil.which('uhubctl'):
+        return False
+    if time.time() - _last_power_cycle < USB_POWER_MIN_GAP_S:
+        log.warning('USB power was cycled less than two minutes ago; not again yet')
+        return False
+    _last_power_cycle = time.time()
+    log.warning(f'Cycling USB power on hubs {" ".join(USB_POWER_HUBS)} for {USB_POWER_OFF_S:.0f}s')
+    try:
+        for hub in USB_POWER_HUBS:
+            subprocess.run(['uhubctl', '-l', hub, '-a', '0'], capture_output=True, timeout=20)
+        time.sleep(USB_POWER_OFF_S)
+    finally:
+        for hub in reversed(USB_POWER_HUBS):
+            subprocess.run(['uhubctl', '-l', hub, '-a', '1'], capture_output=True, timeout=20)
+    time.sleep(3)
+    return True
+
+
+class Session:
+    """One libgphoto2 session, opened on first use and kept.
+
+    Every method that touches the camera must be called with _lock held.
+    Any libgphoto2 error closes the session; the next call opens a new one.
+    """
+
+    def __init__(self):
+        self._cam = None
+        self.last_used = 0.0
+        self.info = {'session': 'closed', 'model': None, 'mode': None,
+                     'battery': None, 'as_of': None, 'last_error': None,
+                     'usb_power_cycles': 0}
+        self.note = None    # something the user should hear about this frame
+
+    # -- open / close --
+
+    @staticmethod
+    def detect():
+        """Camera models on USB right now. Fast: no session is opened."""
+        return [name for name, _addr in gp.check_result(gp.gp_camera_autodetect())]
+
+    def is_open(self):
+        return self._cam is not None
+
+    def _wait_for_camera(self):
+        deadline = time.time() + CAMERA_WAIT_S
+        while True:
+            try:
+                found = self.detect()
+            except gp.GPhoto2Error as e:
+                found = []
+                log.warning(f'USB scan failed: {e}')
+            if found:
+                return found[0]
+            if time.time() >= deadline:
+                raise CameraError('No camera on USB. Is it switched on, with '
+                                  'USB Connection set to PC Remote?')
+            time.sleep(2)
+
+    def _init(self, model):
+        t0 = time.time()
+        cam = gp.Camera()
+        cam.init()
+        self._cam = cam
+        self.info.update(session='open', model=model, last_error=None)
+        log.info(f'Session opened with {model} in {time.time()-t0:.1f}s')
+        self._drain()
+        self._refresh_info()
+        self.last_used = time.time()
+
+    def open(self):
+        if self._cam is not None:
+            return
+        model = self._wait_for_camera()
+        try:
+            self._init(model)
+            return
+        except gp.GPhoto2Error as e:
+            first = e
+            log.warning(f'{model} is on USB but would not open a session ({e})')
+        if not _power_cycle_usb():
+            raise CameraError(f'{model} is on USB but is not answering ({first}). '
+                              f'Pull its USB cable out and put it back.')
+        self.info['usb_power_cycles'] += 1
+        model = self._wait_for_camera()
+        try:
+            self._init(model)
+        except gp.GPhoto2Error as e:
+            raise CameraError(f'{model} is still not answering after its USB power '
+                              f'was cycled ({e}). Switch the camera off and on.')
+        self.note = 'The camera had stopped answering; its USB power was cycled and it is back.'
+        log.warning(self.note)
+
+    def close(self, why=''):
+        cam, self._cam = self._cam, None
+        if cam is None:
+            return
+        try:
+            cam.exit()
+        except Exception as e:
+            log.debug(f'exit: {e}')
+        self.info['session'] = 'closed'
+        log.info(f'Session closed{": " + why if why else ""}')
+
+    # -- small helpers --
+
+    def _get(self, name):
+        return self._cam.get_single_config(name).get_value()
+
+    def _choices(self, name):
+        w = self._cam.get_single_config(name)
+        return [w.get_choice(i) for i in range(w.count_choices())]
+
+    def _set(self, name, value):
+        """Set and read back. Returns True if the camera had to be changed."""
+        w = self._cam.get_single_config(name)
+        if w.get_value() == value:
+            return False
+        w.set_value(value)
+        self._cam.set_single_config(name, w)
+        got = self._get(name)
+        if got != value:
+            # One more go: the a6400 steps to the value and can stop one short.
+            w = self._cam.get_single_config(name)
+            w.set_value(value)
+            self._cam.set_single_config(name, w)
+            got = self._get(name)
+        if got != value:
+            raise CameraError(f'The camera would not take {name}={value} '
+                              f'(it reports {got}). Is the mode dial on M?')
+        return True
+
+    def _drain(self):
+        """Read events until the camera has been silent for DRAIN_QUIET_S.
+
+        Returns any files it announced meanwhile. See the module docstring:
+        this is what stops the next shutter press restarting the camera.
+        """
+        start = last = time.time()
+        files = []
+        while time.time() - last < DRAIN_QUIET_S and time.time() - start < DRAIN_MAX_S:
+            ev, data = self._cam.wait_for_event(200)
+            if ev != gp.GP_EVENT_TIMEOUT:
+                last = time.time()
+            if ev == gp.GP_EVENT_FILE_ADDED:
+                files.append((data.folder, data.name))
+        return files
+
+    def _refresh_info(self):
+        try:
+            self.info['mode'] = self._get('expprogram')
+            self.info['battery'] = self._get('batterylevel')
+            self.info['as_of'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
+        except gp.GPhoto2Error as e:
+            log.warning(f'Could not read mode/battery: {e}')
+
+    def _fetch(self, folder, name, output, prefix, n):
+        ext = os.path.splitext(name)[1].lstrip('.').upper() or 'ARW'
+        dst = os.path.join(output, f'{prefix}_{n}.{ext}')
+        self._cam.file_get(folder, name, gp.GP_FILE_TYPE_NORMAL).save(dst)
+        try:
+            self._cam.file_delete(folder, name)
+        except gp.GPhoto2Error as e:
+            log.debug(f'delete {name}: {e}')
+        return dst
+
+    # -- settings --
+
+    def _shutter_choice(self, exposure):
+        """The camera's own name for this shutter speed ('32/10', '1/20')."""
+        best, best_d = None, None
+        for c in self._choices('shutterspeed'):
+            sec = _seconds_of(c)
+            if sec is None or sec <= 0:
+                continue
+            d = abs(_math.log(sec) - _math.log(exposure))
+            if best_d is None or d < best_d:
+                best, best_d = c, d
+        # Sony names 1/3-stop speeds loosely (0.3 s is '1/3', 11% away); 15%
+        # covers that and is still well inside a third of a stop (26%).
+        if best is None or best_d > _math.log(1.15):
+            raise CameraError(f'The camera does not offer a shutter speed of '
+                              f'{exposure} s (nearest: {best}).')
+        return best
+
+    def prepare(self, exposure, iso, bulb):
+        """Open if needed, check the mode dial, put the settings on the camera."""
+        self.open()
+        mode = self._get('expprogram')
+        self.info['mode'] = mode
+        if mode != 'M':
+            raise CameraError(f"The camera's mode dial is on '{mode}'. Turn it to M.")
+        ss = 'Bulb' if bulb else self._shutter_choice(exposure)
+        t0 = time.time()
+        changed = [n for n, v in (('shutterspeed', ss), ('iso', str(iso)))
+                   if self._set(n, v)]
+        if changed:
+            log.info(f'Set {", ".join(changed)} in {time.time()-t0:.1f}s')
+        return ss
+
+    # -- the two ways to take a frame --
+
+    def shoot(self):
+        """Discrete shutter speed: the camera times the exposure."""
+        path = self._cam.capture(gp.GP_CAPTURE_IMAGE)
+        return [(path.folder, path.name)]
+
+    def shoot_bulb(self, seconds):
+        """Hold the shutter open ourselves. Verified on the a6400 2026-08-20:
+        '--bulb=N' does nothing on this body; the /main/actions/bulb toggle
+        has to be pressed and released, with the exposure spent in between."""
+        def press(v):
+            w = self._cam.get_single_config('bulb')
+            w.set_value(v)
+            self._cam.set_single_config('bulb', w)
+
+        files = []
+        press(1)
+        opened = time.time()
+        try:
+            while time.time() - opened < seconds and not _abort.is_set():
+                ev, data = self._cam.wait_for_event(200)
+                if ev == gp.GP_EVENT_FILE_ADDED:
+                    files.append((data.folder, data.name))
+        finally:
+            press(0)
+        held = time.time() - opened
+        closed = time.time()
+        # The file is announced a second or two after the shutter closes;
+        # allow as long again as the exposure in case the camera runs its own
+        # dark frame (Long Exposure NR).
+        while not files and time.time() - closed < seconds + 60:
+            ev, data = self._cam.wait_for_event(500)
+            if ev == gp.GP_EVENT_FILE_ADDED:
+                files.append((data.folder, data.name))
+        if not files:
+            raise CameraError(f'No frame came back from a {held:.0f}s bulb exposure.')
+        if _abort.is_set():
+            log.info(f'Bulb exposure ended early at {held:.0f}s by abort')
+        return files, held
+
+
+_session = Session()
+
+
+def _capture(exposure, iso, prefix, output, snap=False):
+    """Take one frame. Called with _lock held. Returns (file, exposure, iso)."""
+    errors = []
+    bulb = exposure > 30.0
+    if not bulb:
+        matched_s, _ss, ss_label = _resolve_shutterspeed(exposure)
+        if snap:
+            exposure = next(t[0] for t in _SHUTTER_SPEEDS if t[2] == ss_label)
+        elif not matched_s:
+            req = f'1/{round(1/exposure)}s' if exposure < 1 else f'{exposure}s'
+            errors.append(f'invalid shutter speed {req} (closest: {ss_label}s)')
+    matched_i, iso_str, iso_label = _resolve_iso(iso)
+    if not matched_i:
+        errors.append(f'invalid ISO {iso} (closest: {iso_label})')
+    if errors:
+        raise ValueError('; '.join(errors))
+    iso = int(iso_str)
+    seconds = max(1, int(round(exposure))) if bulb else exposure
 
     _ensure_output_dir(output)
-    seconds = max(1, int(round(exposure)))
+    _abort.clear()
+    _session.note = None
 
-    # Two traps here, both verified on hardware 2026-08-20 against the a6400.
-    #
-    # 1. The shutter speed must be set by FULL PATH with a capital B.
-    #    'shutterspeed=bulb' fails with "Property 'shutterspeed' not found",
-    #    which is a misleading message - the property exists, the lowercase
-    #    value does not match the 'Bulb' choice.
-    # 2. '--bulb=N' does nothing on this body. It exits 0, produces no file,
-    #    and returns early - which looked exactly like a 30s bulb ceiling.
-    #    The shutter has to be opened and closed explicitly via the
-    #    /main/actions/bulb toggle, with the exposure spent waiting between.
-    #
-    # Setting shutterspeed is a separate invocation: combining it with the
-    # bulb toggle in one command is what produced the "not found" error.
-    pre = ['gphoto2', '--set-config', '/main/capturesettings/shutterspeed=Bulb']
-    if iso_str:
-        pre += ['--set-config', f'iso={iso_str}']
-    rp = subprocess.run(pre, capture_output=True, text=True, timeout=60)
-    if rp.returncode != 0:
-        raise RuntimeError(f'gphoto2 bulb setup failed: {rp.stderr.strip()}')
+    # Settings first. Nothing has been exposed yet, so if the session turns out
+    # to be dead (camera switched off and on since the last frame) it is safe
+    # to open a new one and try once more.
+    for attempt in (1, 2):
+        try:
+            ss = _session.prepare(seconds, iso, bulb)
+            break
+        except gp.GPhoto2Error as e:
+            _session.close(f'settings failed: {e}')
+            if attempt == 2:
+                raise CameraError(f'The camera stopped answering while its '
+                                  f'settings were being changed ({e}).')
+            log.warning('Session was dead; opening a new one')
 
-    # Downloading a 24MB ARW off the a6400 takes a few seconds; be generous
-    # rather than truncating the transfer and losing the frame.
-    download_wait = max(15, seconds // 4)
-    cmd = ['gphoto2',
-           '--set-config', '/main/actions/bulb=1',
-           '--wait-event=%ds' % seconds,
-           '--set-config', '/main/actions/bulb=0',
-           '--wait-event-and-download=%ds' % download_wait,
-           '--filename', os.path.join(output, f'{prefix}_%n.%C'),
-           '--force-overwrite']
-
-    log.info(f'gphoto2 bulb: {seconds}s iso={iso}')
+    log.info(f'Exposing: shutterspeed={ss}{f" {seconds}s" if bulb else ""} iso={iso}')
     t0 = time.time()
-    r = subprocess.run(cmd, capture_output=True, text=True,
-                       timeout=seconds + download_wait + 60)
-    if r.returncode != 0:
-        raise RuntimeError(f'gphoto2 bulb failed: {r.stderr.strip()}')
-    log.info(f'gphoto2 bulb done in {time.time()-t0:.1f}s')
+    try:
+        if bulb:
+            files, held = _session.shoot_bulb(seconds)
+            if _abort.is_set():
+                seconds = round(held, 1)    # what the frame really got
+        else:
+            files = _session.shoot()
+        saved = [_session._fetch(f, n, output, prefix, i + 1)
+                 for i, (f, n) in enumerate(files)]
+        # RAW+JPEG announces its second file here.
+        for f, n in _session._drain():
+            saved.append(_session._fetch(f, n, output, prefix, len(saved) + 1))
+        _session._refresh_info()
+    except gp.GPhoto2Error as e:
+        _session.close(f'capture failed: {e}')
+        raise CameraError(f'The camera failed during the exposure ({e}). '
+                          f'It may be restarting.')
+    _session.last_used = time.time()
+    log.info(f'Frame done in {time.time()-t0:.1f}s: {", ".join(os.path.basename(p) for p in saved)}')
 
-    candidates = sorted(glob.glob(os.path.join(output, f'{prefix}_*')),
-                        key=os.path.getmtime, reverse=True)
-    if not candidates:
-        raise RuntimeError('gphoto2 bulb: no output file found')
-    jpegs = [f for f in candidates if f.lower().endswith(('.jpg', '.jpeg'))]
-    return jpegs[0] if jpegs else candidates[0]
+    jpegs = [f for f in saved if f.lower().endswith(('.jpg', '.jpeg'))]
+    return (jpegs[0] if jpegs else saved[0]), float(seconds), iso
+
+
+def _idle_closer():
+    """Close a session nobody has used for IDLE_CLOSE_S."""
+    while True:
+        time.sleep(5)
+        if not _session.is_open() or time.time() - _session.last_used < IDLE_CLOSE_S:
+            continue
+        if _lock.acquire(blocking=False):
+            try:
+                if _session.is_open() and time.time() - _session.last_used >= IDLE_CLOSE_S:
+                    _session.close(f'idle {IDLE_CLOSE_S:.0f}s')
+            finally:
+                _lock.release()
 
 
 # ── Preview extraction ────────────────────────────────────────────────────────
@@ -494,16 +539,41 @@ def _extract_preview(raw_path):
 
 # ── HTTP handler ──────────────────────────────────────────────────────────────
 
-def _do_capture(data):
-    exposure = float(data['exposure'])
-    iso      = int(data['iso'])
-    prefix   = data['prefix']
-    output   = data.get('output', '/shots')
-
-    if exposure > 30.0:
-        return _capture_gphoto2_bulb(exposure, iso, prefix, output)
+def _camera_report():
+    """What is known, without waiting on a capture in progress."""
+    report = dict(_session.info)
+    if _lock.acquire(blocking=False):
+        try:
+            report['busy'] = False
+            try:
+                report['present'] = bool(Session.detect())
+            except gp.GPhoto2Error:
+                report['present'] = None
+        finally:
+            _lock.release()
     else:
-        return _capture_gphoto2(exposure, iso, prefix, output)
+        report['busy'] = True
+        report['present'] = True
+    return report
+
+
+def _battery():
+    """Battery level. Opens a session if there is none; cached while busy."""
+    if not _lock.acquire(timeout=1):
+        return {'ok': True, 'level': _session.info.get('battery'), 'cached': True}
+    try:
+        try:
+            _session.open()
+            _session._refresh_info()
+            _session.last_used = time.time()
+        except gp.GPhoto2Error as e:
+            _session.close(f'battery read failed: {e}')
+            return {'ok': False, 'error': f'The camera did not answer ({e}).'}
+        except CameraError as e:
+            return {'ok': False, 'error': str(e)}
+        return {'ok': True, 'level': _session.info.get('battery'), 'cached': False}
+    finally:
+        _lock.release()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -513,6 +583,10 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/health':
             self._respond(200, {'ok': True})
+        elif self.path == '/camera':
+            self._respond(200, dict(_camera_report(), ok=True))
+        elif self.path == '/battery':
+            self._respond(200, _battery())
         elif self.path == '/speeds':
             self._respond(200, {'speeds': [t[2] for t in _SHUTTER_SPEEDS]})
         elif self.path == '/isos':
@@ -523,36 +597,72 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get('Content-Length', 0))
         try:
-            data = json.loads(self.rfile.read(length))
+            data = json.loads(self.rfile.read(length) or b'{}')
         except Exception:
             self._respond(400, {'ok': False, 'error': 'bad JSON'})
             return
 
+        if self.path == '/abort':
+            _abort.set()
+            self._respond(200, {'ok': True})
+            return
         if self.path != '/capture':
             self._respond(404, {'ok': False, 'error': 'not found'})
             return
 
         with _lock:
             try:
-                file_path = _do_capture(data)
+                file_path, exposure, iso = _capture(
+                    float(data['exposure']), int(data['iso']), data['prefix'],
+                    data.get('output', '/shots'), bool(data.get('snap')))
                 preview_path = None
-                if file_path and not file_path.lower().endswith(('.jpg', '.jpeg')):
+                if not file_path.lower().endswith(('.jpg', '.jpeg')):
                     preview_path = _extract_preview(file_path)
-                self._respond(200, {'ok': True, 'file': file_path, 'preview': preview_path})
+                _session.info['last_error'] = None
+                self._respond(200, {'ok': True, 'file': file_path, 'preview': preview_path,
+                                    'exposure': exposure, 'iso': iso,
+                                    'battery': _session.info.get('battery'),
+                                    'note': _session.note})
             except Exception as e:
                 log.error(f'Capture error: {e}')
-                self._respond(200, {'ok': False, 'error': str(e)})
+                _session.info['last_error'] = str(e)
+                # A request that is wrong in itself (no such shutter speed) is
+                # 'fatal': asking again cannot help. Anything to do with the
+                # camera's state may clear, and is worth another frame.
+                fatal = isinstance(e, (ValueError, KeyError, TypeError))
+                self._respond(200, {'ok': False, 'error': str(e), 'fatal': fatal})
 
     def _respond(self, code, payload):
         body = json.dumps(payload).encode()
-        self.send_response(code)
-        self.send_header('Content-Type', 'application/json')
-        self.send_header('Content-Length', str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass   # the caller gave up waiting; the frame is on disk regardless
+
+
+def _shutdown(signum, _frame):
+    """Leave the camera with its session closed, not cut off mid-sentence."""
+    log.info(f'Signal {signum}: closing the camera session')
+    _abort.set()
+    if _lock.acquire(timeout=8):
+        try:
+            _session.close('service stopping')
+        finally:
+            _lock.release()
+    else:
+        log.warning('An exposure is still running; stopping without closing the session')
+    os._exit(0)
 
 
 if __name__ == '__main__':
-    server = HTTPServer(('', SERVICE_PORT), _Handler)
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    threading.Thread(target=_idle_closer, daemon=True).start()
+    server = ThreadingHTTPServer(('', SERVICE_PORT), _Handler)
+    server.daemon_threads = True
     log.info(f'Capture service listening on :{SERVICE_PORT}')
     server.serve_forever()

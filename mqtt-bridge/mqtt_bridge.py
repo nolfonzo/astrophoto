@@ -348,7 +348,10 @@ def resolve_capture_params(params, mode):
     Returns (frames, exposure, iso, ignored_keys).
     iso=None means skip ISO setting (Auto ISO mode).
     """
-    defaults = current_defaults()
+    # The active settings, over the camera's baseline: a loaded timelapse
+    # profile has no 'frames' or 'exposure' of its own (it has a duration and
+    # a ramp), and used to raise KeyError here.
+    defaults = {**current_camera_defaults(), **current_defaults()}
     frames = int(params.get('frames', defaults['frames']))
     ignored = []
 
@@ -965,27 +968,75 @@ def pub(subtopic, payload):
         _mqtt_client.publish(f'{MQTT_PREFIX}/{subtopic}', json.dumps(payload))
 
 
-def capture_one_frame(output, prefix, iso, exposure):
-    """Delegate capture to the indiserver capture service. Returns (ok, file_path)."""
+def capture_one_frame(output, prefix, iso, exposure, snap=False):
+    """Ask the capture service for one frame.
+
+    Returns its reply: {'ok', 'file', 'preview', 'exposure', 'iso', 'battery'}
+    or {'ok': False, 'error': <why, in words>, 'fatal': <bool>}. 'fatal' means
+    the request itself was wrong and asking again cannot help.
+    """
     import urllib.request as _urllib
     payload = json.dumps({
         'exposure': exposure,
         'iso': iso,
         'prefix': prefix,
         'output': output,
+        'snap': snap,
     }).encode()
     url = f'http://{INDI_HOST}:{CAPTURE_SERVICE_PORT}/capture'
     req = _urllib.Request(url, data=payload, headers={'Content-Type': 'application/json'})
     try:
-        with _urllib.urlopen(req, timeout=exposure + 120) as resp:
-            result = json.loads(resp.read())
+        # Twice the exposure covers a camera running its own dark frame; the
+        # rest covers a 20 s session open, a wait for a restarting camera and
+        # the download.
+        with _urllib.urlopen(req, timeout=exposure * 2 + 180) as resp:
+            return json.loads(resp.read())
     except Exception as e:
         log.error(f'Capture service error: {e}')
-        return False, None, None
-    return result.get('ok', False), result.get('file'), result.get('preview')
+        return {'ok': False, 'error': f'The capture service did not answer ({e}).'}
+
+
+def _abort_exposure():
+    """Tell the capture service to close the shutter of a bulb exposure."""
+    import urllib.request as _urllib
+    try:
+        req = _urllib.Request(f'http://{INDI_HOST}:{CAPTURE_SERVICE_PORT}/abort',
+                              data=b'{}', headers={'Content-Type': 'application/json'})
+        _urllib.urlopen(req, timeout=5).read()
+    except Exception as e:
+        log.warning(f'Could not signal abort to the capture service: {e}')
+
+
+# A run of more than one frame carries on past a frame that fails, and stops
+# only after this many in a row. One bad frame must not end a three-hour
+# timelapse; a camera that has gone for good must not be asked forever.
+MAX_FAILED_FRAMES_IN_A_ROW = int(os.environ.get('MAX_FAILED_FRAMES', '3'))
+LOW_BATTERY_PERCENT = int(os.environ.get('LOW_BATTERY_PERCENT', '20'))
+
+
+def _battery_percent(level):
+    try:
+        return int(str(level).strip().rstrip('%'))
+    except (TypeError, ValueError):
+        return None
 
 
 def run_capture(params):
+    """Run one capture request. Whatever happens inside, the rig ends up idle
+    and able to take the next command, and the reason is published."""
+    global _capturing
+    try:
+        _run_capture(params)
+    except Exception as e:
+        log.exception('Capture run failed')
+        pub('event/error', {'message': f'Capture stopped by an internal error: {type(e).__name__}: {e}'})
+        pub('status', {'state': 'idle', 'camera': _profile.get('camera', 'unknown')})
+    finally:
+        with _capture_lock:
+            _capturing = False
+
+
+def _run_capture(params):
     global _capturing, _last_preview_path, _last_fits_path, _last_raw_path, _last_hq_jpeg_path, _last_known_mode
 
     # A named profile only supplies defaults; anything given explicitly wins.
@@ -1080,6 +1131,10 @@ def run_capture(params):
             pub('status', {'state': 'idle', 'camera': camera})
             return
 
+    failed_in_a_row = frames_failed = frames_ok = 0
+    battery_warned = False
+    frame_id = None
+    frame_exposure, frame_iso = exposure, iso
     try:
         for i in range(1, frames + 1):
             with _capture_lock:
@@ -1114,30 +1169,71 @@ def run_capture(params):
 
             prefix = f'frame_{session_ts}_{i:04d}'
             frame_start = time.time()
-            try:
-                ok, frame_path, preview_path = capture_one_frame(output, prefix, frame_iso, frame_exposure)
-            except Exception as e:
-                log.error(f'Frame {i} error: {e}')
-                pub('event/error', {'message': str(e)})
+            # Ramp values fall between the camera's shutter speeds; those are
+            # snapped to the nearest one. A speed the user typed is not.
+            result = capture_one_frame(output, prefix, frame_iso, frame_exposure,
+                                       snap=doing_exp_ramp)
+            if not result.get('ok') and not result.get('fatal'):
+                with _capture_lock:
+                    still_wanted = _capturing
+                if still_wanted:
+                    # One retry: the capture service opens a new session if
+                    # the camera restarted or was switched off and on.
+                    log.warning(f'Frame {i}: {result.get("error")} - retrying in 3s')
+                    time.sleep(3)
+                    result = capture_one_frame(output, prefix, frame_iso, frame_exposure,
+                                               snap=doing_exp_ramp)
+
+            with _capture_lock:
+                aborted = not _capturing
+            if aborted and not result.get('ok'):
+                pub('event/aborted', {'frame': i - 1, 'total': frames})
                 pub('status', {'state': 'idle', 'camera': camera})
                 return
+            # A frame that did come back is kept even if abort arrived during
+            # it (a bulb exposure cut short); the next pass of the loop stops.
 
-            if not ok:
-                # One retry — recovers from occasional Sony PTP event miss
-                log.warning(f'Frame {i}: capture failed, retrying in 3s...')
-                time.sleep(3)
-                try:
-                    ok, frame_path, preview_path = capture_one_frame(output, prefix, frame_iso, frame_exposure)
-                except Exception as e:
-                    log.error(f'Frame {i} retry error: {e}')
-                    pub('event/error', {'message': str(e)})
+            if not result.get('ok'):
+                why = result.get('error') or 'no reason given'
+                failed_in_a_row += 1
+                frames_failed += 1
+                last_of_run = i == frames
+                if (frames == 1 or result.get('fatal')
+                        or failed_in_a_row >= MAX_FAILED_FRAMES_IN_A_ROW):
+                    if frames == 1:
+                        msg = f'No frame taken: {why}'
+                    elif result.get('fatal'):
+                        msg = f'Stopped at frame {i}/{frames}: {why}'
+                    else:
+                        msg = (f'Stopped at frame {i}/{frames} after {failed_in_a_row} '
+                               f'failed frames in a row. Last reason: {why}')
+                    log.error(msg)
+                    pub('event/error', {'message': msg})
                     pub('status', {'state': 'idle', 'camera': camera})
                     return
+                log.error(f'Frame {i}/{frames} failed: {why}')
+                pub('event/info', {'message': f'\u26a0\ufe0f Frame {i}/{frames} failed, carrying on: {why}'})
+                if not last_of_run and interval > 0:
+                    gap = max(0.0, interval - (time.time() - frame_start))
+                    if gap > 0 and not abortable_sleep(gap):
+                        pub('event/aborted', {'frame': i - 1, 'total': frames})
+                        pub('status', {'state': 'idle', 'camera': camera})
+                        return
+                continue
 
-            if not ok:
-                pub('event/error', {'message': f'Exposure timed out at frame {i}'})
-                pub('status', {'state': 'idle', 'camera': camera})
-                return
+            failed_in_a_row = 0
+            frames_ok += 1
+            if result.get('note'):
+                pub('event/info', {'message': f"\u26a0\ufe0f {result['note']}"})
+            frame_path, preview_path = result.get('file'), result.get('preview')
+            # What the camera was actually set to (a ramp value is snapped; an
+            # aborted bulb exposure is shorter than asked).
+            frame_exposure = round(float(result.get('exposure', frame_exposure)), 5)
+            frame_iso = result.get('iso', frame_iso)
+            pct = _battery_percent(result.get('battery'))
+            if pct is not None and pct <= LOW_BATTERY_PERCENT and not battery_warned:
+                battery_warned = True
+                pub('event/info', {'message': f'\U0001faab Camera battery is at {pct}%.'})
 
             # Use path returned by capture service; fall back to disk scan if missing.
             frame_file = frame_path or find_latest_frame(output, frame_start)
@@ -1207,9 +1303,17 @@ def run_capture(params):
                         pub('status', {'state': 'idle', 'camera': camera})
                         return
 
+        if frames_ok == 0:
+            pub('event/error', {'message': f'No frames were taken ({frames_failed} failed).'})
+            pub('status', {'state': 'idle', 'camera': camera})
+            return
+        if frames_failed:
+            pub('event/info', {'message': f'\u26a0\ufe0f {frames_failed} of {frames} frames failed and were skipped.'})
         complete_payload = {'frames': frames, 'camera': camera, 'mode': mode,
                             'exposure': frame_exposure, 'iso': frame_iso, 'id': frame_id,
                             'profile': dict(_current_profile)}
+        if frames_failed:
+            complete_payload['frames_failed'] = frames_failed
         if interval > 0:
             complete_payload['run_id'] = session_ts
             complete_payload['interval'] = interval
@@ -1240,12 +1344,21 @@ def on_message(client, userdata, msg):
                 pub('event/error', {'message': 'Already capturing'})
                 return
             _capturing = True
+        sequence_keys = ('interval', 'duration', 'frames')
+        if (not payload.get('profile') and _current_profile.get('interval')
+                and not any(k in payload for k in sequence_keys)):
+            # After `profile load timelapse-sunset`, a capture that does not
+            # say how many frames it wants runs that timelapse, ramp and all.
+            # Anything given explicitly still wins. A payload that sets its
+            # own timing is left alone, so half a timelapse is still refused.
+            payload = {**_current_profile, **payload}
         threading.Thread(target=run_capture, args=(payload,), daemon=True).start()
 
     elif topic == 'command/abort':
         with _capture_lock:
             _capturing = False
         log.info('Abort signalled')
+        threading.Thread(target=_abort_exposure, daemon=True).start()
 
     elif topic in ('command/camera', 'command/profile'):
         camera = payload.get('camera', '').lower()
@@ -1406,22 +1519,19 @@ def on_message(client, userdata, msg):
 
     elif topic == 'query/battery':
         def _battery_query():
-            indi = INDIClient(INDI_HOST, INDI_PORT)
+            import urllib.request as _urllib
             try:
-                indi.connect(timeout=15)
-                indi.wait_ready(timeout=20)
-                level = indi.get_battery()
-                global _last_known_mode
-                _last_known_mode = normalise_mode(indi.get_expprogram())
-                pub('event/battery', {'level': level or 'unknown'})
+                url = f'http://{INDI_HOST}:{CAPTURE_SERVICE_PORT}/battery'
+                # Opening a session on the a6400 takes 20 s.
+                with _urllib.urlopen(url, timeout=75) as r:
+                    reply = json.loads(r.read())
             except Exception as e:
                 pub('event/error', {'message': f'Battery query failed: {e}'})
-            finally:
-                try:
-                    indi.disconnect_device()
-                    indi.close()
-                except Exception:
-                    pass
+                return
+            if reply.get('ok'):
+                pub('event/battery', {'level': reply.get('level') or 'unknown'})
+            else:
+                pub('event/error', {'message': f"Battery query failed: {reply.get('error')}"})
         threading.Thread(target=_battery_query, daemon=True).start()
 
     elif topic == 'query/profiles':
