@@ -538,7 +538,23 @@ make your own and use it:
 
 # Known problems
 
-As of 2026-11-29. Each was reproduced, not guessed.
+As of 2026-11-30. Each was reproduced, not guessed.
+
+Found on 2026-11-30, the first tests with the a6400 attached:
+
+- **Every frame takes about 25 seconds, whatever the interval.** A 10 s
+  interval ran at 22 to 29 s per frame. The Pi opens a new connection to the
+  camera for each frame, and the camera stalls that connection for 20 s every
+  time. Any interval under about 30 s is not kept, so the built-in timelapse
+  profiles with 5 and 6 s intervals take four to five times their stated
+  length. One connection kept open for the run took 1.6 s per frame, 5 s with
+  an ISO change (measured by hand; the code does not do this yet).
+- **A 30 s exposure fails with "Exposure timed out".** Each frame is given 60 s
+  in total, and the 20 s stall plus setting the shutter leaves too little.
+  1/20 s works; 35 s (bulb) worked in August. Nothing between was tested.
+- **After that failure the camera stops answering** ("PTP Timeout") while
+  still showing on USB. It needs switching off and on; resetting the USB port
+  from the Pi did not help.
 
 - **`/astro battery` always fails.** It asks an INDI server on the Pi that is
   never started ("Could not connect to INDI at localhost:7624").
