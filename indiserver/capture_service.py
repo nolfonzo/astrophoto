@@ -22,12 +22,15 @@ Why one session (measured on the a6400, 2026-11-30):
 API
 ---
 POST /capture  {"exposure": float, "iso": int, "prefix": str, "output": str,
-                "snap": bool}
+                "snap": bool, "quality": str}
              -> {"ok": true, "file": ..., "preview": ..., "exposure": float,
                  "iso": int, "battery": "100%"}
              -> {"ok": false, "error": "..."}
                snap=true takes the nearest shutter speed the camera has
                instead of refusing an in-between value (exposure ramps).
+               quality sets the camera's image quality for this one frame
+               ("RAW+JPEG (Fine)" gives a full-size JPEG, for the focus
+               check) and puts back what was there.
 POST /abort    closes the shutter of a bulb exposure in progress
 POST /time     {"epoch": seconds, "force": bool}  sets the Pi's clock if it is
                not synchronised (the Pi has no clock of its own)
@@ -469,7 +472,7 @@ class Session:
 _session = Session()
 
 
-def _capture(exposure, iso, prefix, output, snap=False):
+def _capture(exposure, iso, prefix, output, snap=False, quality=None):
     """Take one frame. Called with _lock held. Returns (file, exposure, iso)."""
     errors = []
     bulb = exposure > 30.0
@@ -506,9 +509,17 @@ def _capture(exposure, iso, prefix, output, snap=False):
                                   f'settings were being changed ({e}).')
             log.warning('Session was dead; opening a new one')
 
-    log.info(f'Exposing: shutterspeed={ss}{f" {seconds}s" if bulb else ""} iso={iso}')
+    log.info(f'Exposing: shutterspeed={ss}{f" {seconds}s" if bulb else ""} iso={iso}'
+             f'{f" quality={quality}" if quality else ""}')
     t0 = time.monotonic()
+    previous_quality = None
     try:
+        if quality:
+            previous_quality = _session._get('imagequality')
+            if previous_quality == quality:
+                previous_quality = None
+            else:
+                _session._set('imagequality', quality)
         if bulb:
             files, held = _session.shoot_bulb(seconds)
             if _abort.is_set():
@@ -525,6 +536,16 @@ def _capture(exposure, iso, prefix, output, snap=False):
         _session.close(f'capture failed: {e}')
         raise CameraError(f'The camera failed during the exposure ({e}). '
                           f'It may be restarting.')
+    finally:
+        # Put the image quality back whatever happened, or every later frame
+        # of the night arrives as RAW+JPEG.
+        if previous_quality and _session.is_open():
+            try:
+                _session._set('imagequality', previous_quality)
+            except (gp.GPhoto2Error, CameraError) as e:
+                log.error(f'Could not put image quality back to {previous_quality}: {e}')
+                _session.note = (f'Image quality is still "{quality}"; it could not be put back '
+                                 f'to "{previous_quality}". Set it on the camera.')
     _session.last_used = time.monotonic()
     log.info(f'Frame done in {time.monotonic()-t0:.1f}s: {", ".join(os.path.basename(p) for p in saved)}')
 
@@ -720,7 +741,8 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 file_path, exposure, iso = _capture(
                     float(data['exposure']), int(data['iso']), data['prefix'],
-                    data.get('output', '/shots'), bool(data.get('snap')))
+                    data.get('output', '/shots'), bool(data.get('snap')),
+                    data.get('quality') or None)
                 preview_path = None
                 if not file_path.lower().endswith(('.jpg', '.jpeg')):
                     preview_path = _extract_preview(file_path)

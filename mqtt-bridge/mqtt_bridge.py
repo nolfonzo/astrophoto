@@ -1132,7 +1132,7 @@ def start_run(params):
     return True
 
 
-def capture_one_frame(output, prefix, iso, exposure, snap=False):
+def capture_one_frame(output, prefix, iso, exposure, snap=False, quality=None):
     """Ask the capture service for one frame.
 
     Returns its reply: {'ok', 'file', 'preview', 'exposure', 'iso', 'battery'}
@@ -1146,6 +1146,7 @@ def capture_one_frame(output, prefix, iso, exposure, snap=False):
         'prefix': prefix,
         'output': output,
         'snap': snap,
+        'quality': quality,
     }).encode()
     url = f'http://{INDI_HOST}:{CAPTURE_SERVICE_PORT}/capture'
     req = _urllib.Request(url, data=payload, headers={'Content-Type': 'application/json'})
@@ -1158,6 +1159,49 @@ def capture_one_frame(output, prefix, iso, exposure, snap=False):
     except Exception as e:
         log.error(f'Capture service error: {e}')
         return {'ok': False, 'error': f'The capture service did not answer ({e}).'}
+
+
+FOCUS_QUALITY = os.environ.get('FOCUS_QUALITY', 'RAW+JPEG (Fine)')
+FOCUS_CROP = (1280, 960)
+
+
+def focus_crop(jpeg_path):
+    """A 100% crop around the brightest point of a full-size JPEG, and a number
+    for how sharp it is.
+
+    The preview that comes with every raw frame is 1616 pixels wide, a quarter
+    of the sensor: a star that is out of focus looks the same in it as one that
+    is not. The crop is at full size, taken where the brightest thing is (a
+    star, the moon, a distant light), so focus can be judged on a phone.
+
+    The number is the spread of edge strength in the crop. It only means
+    something compared with another frame of the same scene: turn the focus
+    ring, shoot again, keep going while it rises.
+    """
+    from PIL import Image, ImageFilter, ImageStat
+    im = Image.open(jpeg_path)
+    w, h = im.size
+    cw, ch = min(FOCUS_CROP[0], w), min(FOCUS_CROP[1], h)
+    # Find the brightest area on a small blurred copy, so one hot pixel or a
+    # speck of noise does not decide where to look.
+    small = im.convert('L')
+    small.thumbnail((400, 400))
+    small = small.filter(ImageFilter.GaussianBlur(2))
+    sw, sh = small.size
+    data = small.tobytes()
+    idx = max(range(len(data)), key=data.__getitem__)
+    cx, cy = (idx % sw + 0.5) * w / sw, (idx // sw + 0.5) * h / sh
+    left = int(min(max(cx - cw / 2, 0), w - cw))
+    top = int(min(max(cy - ch / 2, 0), h - ch))
+    crop = im.crop((left, top, left + cw, top + ch))
+    out = os.path.splitext(jpeg_path)[0] + '_focus.jpg'
+    crop.save(out, quality=92)
+    edges = crop.convert('L').filter(ImageFilter.FIND_EDGES)
+    # the filter leaves a bright one-pixel frame at the border; leave it out
+    edges = edges.crop((2, 2, cw - 2, ch - 2))
+    sharpness = round(ImageStat.Stat(edges).stddev[0], 1)
+    where = f'{100 * cx / w:.0f}% across, {100 * cy / h:.0f}% down'
+    return out, sharpness, where
 
 
 def _abort_exposure():
@@ -1257,6 +1301,9 @@ def _run_capture(params):
     exp_start    = float(params.get('exposure_start', 0))
     exp_end      = float(params.get('exposure_end', 0))
     ramp_duration = float(params.get('ramp_duration', 0))  # seconds; 0 = ramp full duration
+    # A focus check: one frame with a full-size JPEG beside the raw, answered
+    # with a 100% crop and a sharpness number instead of the small preview.
+    focus = bool(params.get('focus'))
     doing_iso_ramp = interval > 0 and iso_start > 0 and iso_end > 0
     doing_exp_ramp = interval > 0 and exp_start > 0 and exp_end > 0
 
@@ -1377,7 +1424,8 @@ def _run_capture(params):
             # Ramp values fall between the camera's shutter speeds; those are
             # snapped to the nearest one. A speed the user typed is not.
             result = capture_one_frame(output, prefix, frame_iso, frame_exposure,
-                                       snap=doing_exp_ramp)
+                                       snap=doing_exp_ramp,
+                                       quality=FOCUS_QUALITY if focus else None)
             if not result.get('ok') and not result.get('fatal'):
                 with _capture_lock:
                     still_wanted = _capturing
@@ -1387,7 +1435,8 @@ def _run_capture(params):
                     log.warning(f'Frame {i}: {result.get("error")} - retrying in 3s')
                     time.sleep(3)
                     result = capture_one_frame(output, prefix, frame_iso, frame_exposure,
-                                               snap=doing_exp_ramp)
+                                               snap=doing_exp_ramp,
+                                               quality=FOCUS_QUALITY if focus else None)
 
             with _capture_lock:
                 aborted = not _capturing
@@ -1459,6 +1508,20 @@ def _run_capture(params):
                     jpeg_path = preview_path
                 elif frame_file.lower().endswith(('.jpg', '.jpeg')):
                     jpeg_path = frame_file
+                if focus and jpeg_path and jpeg_path == frame_file:
+                    try:
+                        jpeg_path, sharpness, where = focus_crop(frame_file)
+                        pub('event/info', {'message': (
+                            f'\U0001f50d Focus check: sharpness {sharpness} (higher is sharper; compare '
+                            f'frames of the same scene). The picture is a full-size crop around the '
+                            f'brightest point, {where}.')})
+                    except Exception as e:
+                        log.error(f'Focus crop failed: {e}')
+                        pub('event/info', {'message': f'\u26a0\ufe0f Could not make the focus crop: {e}'})
+                elif focus:
+                    pub('event/info', {'message': (
+                        '\u26a0\ufe0f The camera did not send a full-size JPEG for the focus check, '
+                        'so this is the small preview.')})
                 if jpeg_path:
                     _last_preview_path = jpeg_path
                     pub('event/preview', {'path': jpeg_path, 'id': frame_id})

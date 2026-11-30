@@ -136,6 +136,7 @@ td.act button{min-height:30px;padding:.2rem .7rem;font-size:.8rem;margin-left:.4
         <button id="preview">Preview</button>
         <button class="primary" id="fire">Capture</button>
       </div>
+      <button id="focus" class="wide">Focus check (full-size crop)</button>
       <button id="abort" class="wide">Abort</button>
       <p class="msg" id="err" hidden></p>
     </div>
@@ -307,6 +308,8 @@ window.fetch=function(){return Promise.resolve({ok:true,json:function(){return P
   ok("Shut down asks, then sends command/power", same(last("command/power"),{action:"shutdown"}), last("command/power"));
   window.confirm=function(){return false}; n0=SENT.length; click("reboot");
   ok("declining the question sends nothing", SENT.length===n0);
+  click("focus");
+  ok("Focus check sends the focus-check profile with focus set", same(last("command/capture"),{profile:"focus-check",focus:true}), last("command/capture"));
   emit("status",{state:"waiting",frame:3,total:240,camera:"a6400"});
   ok("the gap between frames counts as busy", /Waiting/.test($("state").textContent) && $("fire").disabled && !$("abort").disabled, [$("state").textContent,$("fire").disabled,$("abort").disabled]);
   emit("status",{state:"capturing",frame:4,total:240,camera:"a6400"});

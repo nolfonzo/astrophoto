@@ -487,6 +487,13 @@
     pub("command/preview", {});
     toast("Preview requested");
   });
+  $("focus").addEventListener("click", function () {
+    $("err").hidden = true;
+    /* One frame at the focus-check settings; the Pi answers with a full-size
+       crop around the brightest point and a sharpness number. */
+    pub("command/capture", { profile: "focus-check", focus: true });
+    toast("Focus check requested");
+  });
   $("abort").addEventListener("click", function () {
     pub("command/abort", {});
     toast("Abort sent");

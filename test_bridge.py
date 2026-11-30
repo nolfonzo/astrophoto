@@ -32,13 +32,24 @@ b.load_profile()
 
 _sleep = time.sleep          # the real one; the bridge's copy is shortened below
 calls, fail_on, frame_secs = [], set(), [0.0]
-def fake_capture(output, prefix, iso, exposure, snap=False):
-    calls.append({'prefix': prefix, 'iso': iso, 'exposure': exposure, 'snap': snap})
+try:
+    from PIL import Image, ImageDraw
+except ImportError:
+    Image = None
+
+def fake_capture(output, prefix, iso, exposure, snap=False, quality=None):
+    calls.append({'prefix': prefix, 'iso': iso, 'exposure': exposure, 'snap': snap, 'quality': quality})
     _sleep(frame_secs[0])
     if len(calls) in fail_on:
         return {'ok': False, 'error': 'stub says no'}
     path = os.path.join(output, f'{prefix}_1.ARW')
     open(path, 'w').write('raw')
+    if quality and Image:
+        # what the camera sends for RAW+JPEG: a full-size JPEG, here black with
+        # one bright "star" three quarters of the way across
+        im = Image.new('RGB', (6000, 4000)); ImageDraw.Draw(im).ellipse((4480, 980, 4520, 1020), fill='white')
+        jpg = os.path.join(output, f'{prefix}_2.JPG'); im.save(jpg)
+        return {'ok': True, 'file': jpg, 'preview': None, 'exposure': exposure, 'iso': iso, 'battery': '80%'}
     open(path[:-4] + '_preview.jpg', 'w').write('jpg')
     return {'ok': True, 'file': path, 'preview': path[:-4] + '_preview.jpg',
             'exposure': exposure, 'iso': iso, 'battery': '80%'}
@@ -134,6 +145,22 @@ reset(); service_calls.clear(); send('command/power', {'action': 'reboot'}); _sl
 check('reboot when idle reaches the capture service', ('/power', {'action': 'reboot'}) in service_calls, service_calls)
 reset(); send('command/power', {'action': 'explode'})
 check('an unknown power action is refused', said('event/error', 'shutdown or reboot'))
+
+print('--- focus check ---')
+reset(); send('command/capture', {'profile': 'focus-check', 'focus': True}); wait_idle()
+check('a focus check asks the camera for a full-size JPEG', calls and calls[0]['quality'] == b.FOCUS_QUALITY, calls)
+reset(); send('command/capture', {'frames': 1, 'exposure': 1, 'iso': 400}); wait_idle()
+check('an ordinary frame does not', calls and calls[0]['quality'] is None, calls)
+if Image:
+    reset(); send('command/capture', {'profile': 'focus-check', 'focus': True}); wait_idle()
+    pv = said('event/preview')
+    crop = pv and pv[0]['path']
+    check('the picture sent is the crop', bool(crop) and crop.endswith('_focus.jpg') and os.path.exists(crop), pv)
+    check('at full size, 1280 x 960', bool(crop) and Image.open(crop).size == (1280, 960))
+    check('taken around the brightest point', bool(crop) and max(Image.open(crop).convert('L').getdata()) > 200)
+    check('with a sharpness number', said('event/info', 'sharpness') and said('event/info', '75% across, 25% down'), said('event/info'))
+else:
+    print('  SKIP  the crop itself (needs Pillow; run this file in the bridge image to cover it)')
 
 print('--- abort ---')
 reset(); frame_secs[0] = 0.4
