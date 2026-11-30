@@ -1031,7 +1031,7 @@ def _fmt_span(seconds):
     m = int(round(seconds / 60))
     if m < 1:
         return 'under a minute'
-    return f'{m} min' if m < 90 else f'{m // 60} h {m % 60:02d} min'
+    return f'about {m} min' if m < 90 else f'about {m // 60} h {m % 60:02d} min'
 
 
 def _service(path, payload=None, timeout=10):
@@ -1564,7 +1564,7 @@ def _run_capture(params):
                             last_progress = now
                             left = (frames - i) * max(interval, now - frame_t0)
                             pub('event/info', {'message': (
-                                f'Frame {i}/{frames} done \u00b7 about {_fmt_span(left)} to go')})
+                                f'Frame {i}/{frames} done \u00b7 {_fmt_span(left)} to go')})
                         pub('status', {'state': 'waiting', 'camera': camera, 'mode': mode,
                                        'frame': i, 'total': frames, 'interval': interval})
                         if not abortable_sleep(gap):
